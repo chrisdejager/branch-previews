@@ -1,0 +1,39 @@
+# Example .github/workflows/ci.yml in an app repository:
+# build and push the images, then deploy the preview of this branch.
+name: ci
+
+on:
+  push:            # every branch; to limit: branches: ['feature/**', 'main']
+  delete:          # branch deleted -> preview removed
+  workflow_dispatch:
+
+jobs:
+  build:
+    if: github.event_name != 'delete'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build and push to GHCR
+        env:
+          TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          img="ghcr.io/${GITHUB_REPOSITORY,,}"          # registry names must be lowercase
+          printf '%s' "$TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for target in php nginx; do                   # targets in your Dockerfile
+            docker build --target "$target" -t "$img-$target:$GITHUB_SHA" .
+            docker push "$img-$target:$GITHUB_SHA"
+          done
+
+  preview:
+    needs: build
+    if: ${{ !failure() && !cancelled() }}              # also runs on delete, when build is skipped
+    uses: OWNER/branch-previews/.github/workflows/preview.yml@v1   # or pin a commit SHA
+    with:
+      ssh_host: ${{ vars.PREVIEW_SSH_HOST }}                # e.g. deploy@example.com
+      ssh_known_hosts: ${{ vars.PREVIEW_SSH_KNOWN_HOSTS }}  # ssh-keyscan -t ed25519 example.com
+    secrets:
+      ssh_key: ${{ secrets.PREVIEW_SSH_KEY }}

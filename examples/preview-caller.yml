@@ -8,7 +8,7 @@ on:
 
 jobs:
   preview:
-    uses: OWNER/branch-previews/.github/workflows/preview.yml@main
+    uses: OWNER/branch-previews/.github/workflows/preview.yml@v1   # or pin a commit SHA
     permissions:
       contents: read
       packages: write

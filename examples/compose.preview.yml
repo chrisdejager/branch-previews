@@ -1,26 +1,24 @@
 # Example compose.preview.yml for a PHP app with PostgreSQL, in the root of the repository.
 #
 # Rules:
+# - Images come from a registry (built by your CI, see examples/ci.yml); nothing is built
+#   on the server. Use ${PREVIEW_SHA} to get the images of exactly this commit.
 # - There is a service `nginx` based on the official nginx image (it includes conf.d/*.conf)
 #   that listens on port 80. Both can be changed with PREVIEW_WEB_SERVICE / PREVIEW_WEB_PORT.
-# - Everything the app needs is in its images (code, dependencies, nginx config) or on the
-#   server in ${PREVIEW_CONFIG}. No bind mounts of source code, no container_name.
+# - Only this file is sent to the server: everything else is in the images or on the server
+#   in ${PREVIEW_CONFIG}. No bind mounts of source code, no container_name.
 #   Published ports are fine; they are removed automatically.
 #
-# Available: ${PREVIEW_CONFIG} ${PREVIEW_URL} ${PREVIEW_NAME} ${PREVIEW_REPO} ${PREVIEW_BRANCH}
-# plus every variable from ${PREVIEW_CONFIG}/.env (such as ${DB_PASSWORD} below).
+# Available: ${PREVIEW_SHA} ${PREVIEW_URL} ${PREVIEW_CONFIG} ${PREVIEW_NAME} ${PREVIEW_REPO}
+# ${PREVIEW_BRANCH}, plus every variable from ${PREVIEW_CONFIG}/.env (like ${DB_PASSWORD}).
 
 services:
   nginx:
-    build:
-      context: .
-      dockerfile: docker/nginx/Dockerfile   # copies public/ and the nginx config
+    image: ghcr.io/owner/my-app-nginx:${PREVIEW_SHA}
     depends_on: [php]
 
   php:
-    build:
-      context: .
-      dockerfile: docker/php/Dockerfile     # installs dependencies in the image
+    image: ghcr.io/owner/my-app-php:${PREVIEW_SHA}
     env_file: ${PREVIEW_CONFIG}/.env
     environment:
       APP_URL: ${PREVIEW_URL}

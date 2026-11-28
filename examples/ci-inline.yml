@@ -1,0 +1,36 @@
+# The same preview steps without the reusable workflow, if you prefer not to depend on
+# an external repository. Add these jobs to your own CI workflow (with on: push and delete).
+jobs:
+  # build: ... (as in examples/ci.yml)
+
+  preview:
+    needs: build
+    if: ${{ !failure() && !cancelled() && github.event_name != 'delete' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with: { sparse-checkout: compose.preview.yml, sparse-checkout-cone-mode: false }
+      - env:
+          KEY: ${{ secrets.PREVIEW_SSH_KEY }}
+          KNOWN_HOSTS: ${{ vars.PREVIEW_SSH_KNOWN_HOSTS }}
+          HOST: ${{ vars.PREVIEW_SSH_HOST }}
+          REPO: ${{ github.event.repository.name }}
+        run: |
+          mkdir -p ~/.ssh && printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          printf '%s\n' "$KEY" > ~/.ssh/key && chmod 600 ~/.ssh/key
+          tar -czf - compose.preview.yml | ssh -i ~/.ssh/key "$HOST" deploy "$REPO" "$GITHUB_REF_NAME" "$GITHUB_SHA"
+
+  preview-remove:
+    if: github.event_name == 'delete' && github.event.ref_type == 'branch'
+    runs-on: ubuntu-latest
+    steps:
+      - env:
+          KEY: ${{ secrets.PREVIEW_SSH_KEY }}
+          KNOWN_HOSTS: ${{ vars.PREVIEW_SSH_KNOWN_HOSTS }}
+          HOST: ${{ vars.PREVIEW_SSH_HOST }}
+          REPO: ${{ github.event.repository.name }}
+          BRANCH: ${{ github.event.ref }}
+        run: |
+          mkdir -p ~/.ssh && printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
+          printf '%s\n' "$KEY" > ~/.ssh/key && chmod 600 ~/.ssh/key
+          ssh -i ~/.ssh/key "$HOST" remove "$REPO" "$BRANCH"

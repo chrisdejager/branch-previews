@@ -6,19 +6,20 @@ Preview environments for every Git branch, on your own server:
 https://<repo>--<branch>.preview.example.com
 ```
 
-Push a branch and a GitHub Action builds the images, pushes them to GHCR and starts the
-preview on your server. Delete the branch and the preview is removed. Your existing nginx keeps
+Push a branch: your CI builds the images as usual, and one extra job tells your server to
+pull them and start the preview. Delete the branch and the preview is removed. Your existing nginx keeps
 serving your other sites, and it is **never reloaded** after the one-time setup.
 
-No Kubernetes, no Traefik, no extra daemon: one Bash script, one reusable workflow and
+No Kubernetes, no Traefik, no extra daemon: one Bash script, one small reusable workflow and
 one nginx server block.
 
 ## How it works
 
 ```
-GitHub Action ── build images ─────────────────▶ ghcr.io
-      │
-      └─ compose.preview.yml + image list ── ssh ──▶ preview deploy   (pulls, never builds)
+your CI ── build images ───────────────────────▶ registry (e.g. ghcr.io)
+   │
+   └─ preview job: compose.preview.yml ── ssh ──▶ preview deploy <repo> <branch> <sha>
+                                                     (pulls, never builds)
 
 browser ──▶ nginx on the host (TLS, optional password)
               └─▶ unix socket  $PREVIEW_ROOT/<repo>--<branch>/sock/nginx.sock
@@ -37,22 +38,23 @@ so nginx never needs to know about it.
 - Wildcard DNS and a wildcard certificate for the preview hostnames:
   `*.example.com` for `{name}-preview.example.com`, or `*.preview.example.com` for
   `{name}.preview.example.com` (a wildcard certificate covers one level only).
-- Apps on GitHub, with a `compose.preview.yml` (see below).
+- Apps on GitHub whose CI pushes their images to a registry, and a `compose.preview.yml` (see below).
 
 ## Server setup (once)
 
 ```bash
-# 1. Script and settings
-sudo install -m 755 bin/preview /usr/local/bin/preview
-sudo install -m 644 examples/preview.env /etc/preview.env
+# 1. Script and example settings (no checkout needed)
+URL=https://raw.githubusercontent.com/OWNER/branch-previews/v1
+sudo curl -fsSL -o /usr/local/bin/preview "$URL/bin/preview" && sudo chmod 755 /usr/local/bin/preview
+[ -f /etc/preview.env ] || sudo curl -fsSL -o /etc/preview.env "$URL/examples/preview.env"
 sudo nano /etc/preview.env                     # set PREVIEW_HOST and the certificate paths
 
 # 2. Directories (defaults; change them in /etc/preview.env)
 sudo install -d -o deploy -g deploy -m 755 /srv/previews
 sudo install -d -o deploy -g deploy -m 700 /srv/preview-config
 
-# 3. Let the deploy user pull private images
-#    (a classic token with only read:packages, from github.com/settings/tokens)
+# 3. Only for private images: let the deploy user pull them
+#    (for GHCR: a classic token with only read:packages, from github.com/settings/tokens)
 sudo -u deploy docker login ghcr.io -u <github-user>
 
 # 4. nginx: the only reload you will ever need
@@ -62,6 +64,8 @@ sudo nginx -t && sudo systemctl reload nginx
 # 5. Optional: remove previews that were not deployed for 14 days
 echo '0 4 * * * deploy /usr/local/bin/preview prune 14' | sudo tee /etc/cron.d/preview-prune
 ```
+
+To update later, run the first `curl` line again (with a newer tag if you like).
 
 Check two things:
 
@@ -89,9 +93,28 @@ of the deploy user are not affected.
 
 ## App setup
 
-1. Add `.github/workflows/preview.yml` from [`examples/preview-caller.yml`](examples/preview-caller.yml)
-   (replace `OWNER`).
-2. Set the repository (or organization) variables and secret:
+1. **Build and push images in your CI**, tagged with the commit SHA, for example
+   `ghcr.io/owner/my-app-php:<sha>`. How you build is up to you; branch-previews only pulls.
+2. **Add a preview job** that runs after the build. See [`examples/ci.yml`](examples/ci.yml):
+
+   ```yaml
+   preview:
+     needs: build
+     if: ${{ !failure() && !cancelled() }}     # also runs on branch delete
+     uses: OWNER/branch-previews/.github/workflows/preview.yml@v1
+     with:
+       ssh_host: ${{ vars.PREVIEW_SSH_HOST }}
+       ssh_known_hosts: ${{ vars.PREVIEW_SSH_KNOWN_HOSTS }}
+     secrets:
+       ssh_key: ${{ secrets.PREVIEW_SSH_KEY }}
+   ```
+
+   Make sure your workflow also runs `on: delete`, so a deleted branch removes its preview.
+   You don't need to fork this repository. `@v1` follows the latest v1 release; to control
+   updates yourself, pin a commit SHA instead (the workflow receives your SSH key).
+   Prefer no external workflow at all? [`examples/ci-inline.yml`](examples/ci-inline.yml) has
+   the same steps inline.
+3. **Set the repository (or organization) variables and secret:**
 
    ```bash
    gh variable set PREVIEW_SSH_HOST        -R owner/app --body 'deploy@example.com'
@@ -99,12 +122,12 @@ of the deploy user are not affected.
    gh secret   set PREVIEW_SSH_KEY         -R owner/app < preview_key
    ```
 
-3. Add a `compose.preview.yml` to the root of the repository, see
+4. **Add a `compose.preview.yml`** to the root of the repository, see
    [`examples/compose.preview.yml`](examples/compose.preview.yml). It is always taken from the pushed branch.
+   - Refer to your images with `${PREVIEW_SHA}`, e.g. `image: ghcr.io/owner/my-app-php:${PREVIEW_SHA}`.
+     Nothing is built on the server; a `build:` section is ignored.
    - It needs a service `nginx`, based on the official nginx image (which includes `conf.d/*.conf`),
      listening on port 80. Both can be changed with `PREVIEW_WEB_SERVICE` and `PREVIEW_WEB_PORT`.
-   - Services with `build:` are built in CI and pushed as
-     `ghcr.io/<owner>/<repo>-<service>:<commit>`. Services with only `image:` are pulled as they are.
    - Only this file is sent to the server. Code, dependencies and configuration belong **in the images**,
      so don't bind-mount source code.
    - No `container_name:`, otherwise two branches clash. Published ports are fine; they are removed.
@@ -131,6 +154,7 @@ These variables are always available in `compose.preview.yml`:
 
 | variable | example |
 |---|---|
+| `PREVIEW_SHA` | the pushed commit, e.g. `3f2a9c1...` |
 | `PREVIEW_CONFIG` | `/srv/preview-config/my-app` |
 | `PREVIEW_URL` | `https://my-app--feature-x.preview.example.com` |
 | `PREVIEW_NAME` | `my-app--feature-x` |
@@ -172,8 +196,8 @@ preview prune 7                      # previews not deployed for 7 days
   shortened and get a short hash.
 - **Pull before stop:** new images are pulled first. If that fails, the previous version keeps running.
 - **Data survives redeploys:** volumes are kept on a redeploy and removed only by `remove` or `prune`.
-- **Images:** old images are removed from the server on redeploy and remove. They stay on GHCR;
-  clean them up under your packages on GitHub.
+- **Images:** old images are removed from the server on redeploy and remove. They stay in your
+  registry; on GHCR, clean them up under your packages (private packages count towards your storage).
 - **Real client IP:** the app sees `127.0.0.1` as proxy and gets `X-Forwarded-For`, `-Proto` and `-Host`.
   Trust `127.0.0.1` as a proxy in your framework, or it may generate `http://` links.
 - **IPv6:** the generated config listens on `[::]` too. Remove those lines if your server has no IPv6.

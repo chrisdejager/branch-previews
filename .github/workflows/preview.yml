@@ -1,9 +1,9 @@
-# Reusable workflow. Call it from an app repository (see examples/preview-caller.yml).
+# Reusable workflow: tell the server to deploy (or remove) the preview of a branch.
+# It does not build anything: the images must already be in a registry, built by
+# the app's own CI. See examples/ci.yml.
 #
-# On push:   build every service in compose.preview.yml that has `build:`, push it to
-#            ghcr.io/<owner>/<repo>-<service>:<sha>, then send compose.preview.yml and the
-#            image list to the server, which only pulls and starts.
-# On delete: remove the preview of the deleted branch.
+# On push:   send compose.preview.yml to the server: preview deploy <repo> <branch> <sha>
+# On delete: preview remove <repo> <branch>
 name: preview
 
 on:
@@ -25,17 +25,15 @@ on:
 jobs:
   preview:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      packages: write
-    env:
-      BRANCH: ${{ github.event_name == 'delete' && github.event.ref || github.ref_name }}
-      REPO: ${{ github.event.repository.name }}
-      HOST: ${{ inputs.ssh_host }}
+    if: github.event_name != 'delete' || github.event.ref_type == 'branch'
     concurrency:
       group: preview-${{ github.repository }}-${{ github.event_name == 'delete' && github.event.ref || github.ref_name }}
       cancel-in-progress: true
-    if: github.event_name != 'delete' || github.event.ref_type == 'branch'
+    env:
+      REPO: ${{ github.event.repository.name }}
+      BRANCH: ${{ github.event_name == 'delete' && github.event.ref || github.ref_name }}
+      SHA: ${{ github.sha }}
+      HOST: ${{ inputs.ssh_host }}
     steps:
       - name: Set up SSH
         env:
@@ -50,43 +48,19 @@ jobs:
         if: github.event_name == 'delete'
         run: ssh -i ~/.ssh/preview_key "$HOST" remove "$REPO" "$BRANCH"
 
-      - uses: actions/checkout@v4
+      - name: Get compose.preview.yml
         if: github.event_name != 'delete'
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: compose.preview.yml
+          sparse-checkout-cone-mode: false
 
-      - name: Build and push images
+      - name: Deploy preview
         if: github.event_name != 'delete'
-        env:
-          OWNER: ${{ github.repository_owner }}
-          TAG: ${{ github.sha }}
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          ACTOR: ${{ github.actor }}
         run: |
           set -euo pipefail
           [ -f compose.preview.yml ] || { echo "::error::no compose.preview.yml in this branch"; exit 1; }
-          lc() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9._]+/-/g; s/^-+//; s/-+$//'; }
-          prefix="ghcr.io/$(lc "$OWNER")/$(lc "$REPO")"
-          mkdir -p .preview
-
-          # Only the build sections, without interpolation (.env files exist only on the server).
-          docker compose -f compose.preview.yml config --no-interpolate --format json \
-            | jq --arg p "$prefix" --arg t "$TAG" '{services: (.services | with_entries(
-                select(.value.build)
-                | .value = {build: .value.build, image: ($p + "-" + (.key | ascii_downcase) + ":" + $t)}))}' \
-            > .preview/build.json
-          jq '{services: (.services | map_values({image}))}' .preview/build.json > .preview/images.yml
-          cat .preview/images.yml
-
-          if [ "$(jq '.services | length' .preview/build.json)" -gt 0 ]; then
-            printf '%s' "$GH_TOKEN" | docker login ghcr.io -u "$ACTOR" --password-stdin
-            docker compose -f .preview/build.json build
-            docker compose -f .preview/build.json push
-          fi
-
-      - name: Deploy
-        if: github.event_name != 'delete'
-        run: |
-          set -euo pipefail
-          tar -czf - compose.preview.yml .preview/images.yml \
-            | ssh -i ~/.ssh/preview_key "$HOST" deploy "$REPO" "$BRANCH" \
+          tar -czf - compose.preview.yml \
+            | ssh -i ~/.ssh/preview_key "$HOST" deploy "$REPO" "$BRANCH" "$SHA" \
             | tee /tmp/out
           echo "### Preview: $(tail -n1 /tmp/out)" >> "$GITHUB_STEP_SUMMARY"
