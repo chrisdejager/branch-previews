@@ -1,0 +1,338 @@
+#!/usr/bin/env bash
+# preview: run every Git branch as its own preview environment on one server,
+#          behind your existing nginx, without ever reloading it.
+#
+#   preview deploy <repo> <branch>   read a tar.gz with compose.preview.yml (+ .preview/images.yml) from stdin
+#   preview remove <repo> <branch>   remove one preview
+#   preview remove <repo>            remove all previews of a repo
+#   preview remove --all             remove everything
+#   preview list                     show all previews
+#   preview logs <repo> <branch>     show recent logs
+#   preview prune [days]             remove previews not deployed for N days (default 14)
+#   preview nginx-config             print the host nginx config (install once)
+#   preview ssh                      forced command for the CI key (allows deploy/remove only)
+#
+# Settings are read from $PREVIEW_ENV (default /etc/preview.env), see examples/preview.env.
+set -euo pipefail
+shopt -s nullglob
+
+# shellcheck disable=SC1090
+[[ -f ${PREVIEW_ENV:-/etc/preview.env} ]] && . "${PREVIEW_ENV:-/etc/preview.env}"
+
+PREVIEW_HOST=${PREVIEW_HOST:-}                               # e.g. {name}.preview.example.com
+PREVIEW_ROOT=${PREVIEW_ROOT:-/srv/previews}                  # one directory per preview
+PREVIEW_CONFIG_DIR=${PREVIEW_CONFIG_DIR:-/srv/preview-config}  # per repo: .env, htpasswd, files
+PREVIEW_WEB_SERVICE=${PREVIEW_WEB_SERVICE:-nginx}            # compose service that serves HTTP
+PREVIEW_WEB_PORT=${PREVIEW_WEB_PORT:-80}                     # port that service listens on
+PREVIEW_HELPER_IMAGE=${PREVIEW_HELPER_IMAGE:-alpine}         # used to delete root-owned files
+
+COMPOSE_FILE=compose.preview.yml
+IMAGES_FILE=.preview/images.yml
+
+die() { echo "preview: $*" >&2; exit 1; }
+
+# Lowercase; every run of other characters becomes one dash. A slug never contains
+# "--", so "--" unambiguously separates repo and branch.
+slug() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//'; }
+
+# PREVIEW_HOST must contain {name} exactly once, inside one DNS label.
+check_host() {
+    [[ -n $PREVIEW_HOST ]] || die "PREVIEW_HOST is not set (see /etc/preview.env)"
+    [[ $PREVIEW_HOST =~ ^[a-z0-9.-]*\{name\}[a-z0-9.-]*$ ]] \
+        || die "PREVIEW_HOST must contain {name} once, plus only a-z, 0-9, '.' and '-'"
+    # characters that share the DNS label with {name}
+    local before=${PREVIEW_HOST%%\{name\}*}; before=${before##*.}
+    local after=${PREVIEW_HOST#*\{name\}}; after=${after%%.*}
+    NAME_MAX=$(( 63 - ${#before} - ${#after} ))
+}
+host_for() { printf '%s' "${PREVIEW_HOST/\{name\}/$1}"; }
+
+# <repo>--<branch>, shortened (with a hash) so that the DNS label stays <= 63 chars.
+instance_name() {
+    local repo branch name hash
+    repo=$(slug "$1"); branch=$(slug "$2")
+    [[ -n $repo && -n $branch ]] || die "invalid repo or branch: '$1' '$2'"
+    (( ${#repo} <= NAME_MAX - 20 )) || die "repo name too long: $repo"
+    name="$repo--$branch"
+    if (( ${#name} > NAME_MAX )); then
+        hash=$(printf '%s' "$2" | sha1sum | cut -c1-6)
+        branch=${branch:0:$(( NAME_MAX - ${#repo} - 9 ))}; branch=${branch%-}
+        name="$repo--$branch-$hash"
+    fi
+    printf '%s' "$name"
+}
+
+# Variables available in compose.preview.yml
+set_env() { # <repo> <branch> <name>
+    export PREVIEW_REPO=$1 PREVIEW_BRANCH=$2 PREVIEW_NAME=$3
+    PREVIEW_URL="https://$(host_for "$3")"; export PREVIEW_URL
+    PREVIEW_CONFIG="$PREVIEW_CONFIG_DIR/$(slug "$1")"; export PREVIEW_CONFIG
+}
+
+# compose <name> <src-dir> <with-override:0|1> <args...>   (call set_env first)
+compose() {
+    local name=$1 src=$2 ov=$3; shift 3
+    local args=()
+    [[ -f $PREVIEW_CONFIG/.env ]] && args+=(--env-file "$PREVIEW_CONFIG/.env")
+    args+=(-f "$src/$COMPOSE_FILE")
+    [[ -f $src/$IMAGES_FILE ]] && args+=(-f "$src/$IMAGES_FILE")
+    (( ov )) && args+=(-f "$PREVIEW_ROOT/$name/override.yml")
+    docker compose --project-name "$name" --project-directory "$src" "${args[@]}" "$@"
+}
+
+# compose for an existing preview (repo and branch are stored in .meta)
+dc() {
+    local repo branch
+    { read -r repo; read -r branch; } <"$PREVIEW_ROOT/$1/.meta"
+    set_env "$repo" "$branch" "$1"
+    compose "$1" "$PREVIEW_ROOT/$1/src" 1 "${@:2}"
+}
+exists() { [[ -f $PREVIEW_ROOT/$1/.meta && -d $PREVIEW_ROOT/$1/src ]]; }
+
+# Containers often write root-owned files into mounts, so delete through docker.
+rootrm() {
+    [[ -e $1 ]] || return 0
+    docker run --rm -v "$(dirname "$1"):/p" "$PREVIEW_HELPER_IMAGE" rm -rf "/p/$(basename "$1")"
+}
+
+# Extra server block inside the web container: listen on the socket, forward to the app.
+write_socket_conf() {
+    cat >"$1/socket.conf" <<EOF
+server {
+    listen unix:/sock/nginx.sock;
+    client_max_body_size 0;
+    location / {
+        proxy_pass http://127.0.0.1:$PREVIEW_WEB_PORT;
+        proxy_http_version 1.1;
+        proxy_set_header Host              \$host;
+        proxy_set_header X-Forwarded-For   \$http_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto \$http_x_forwarded_proto;
+        proxy_set_header X-Forwarded-Host  \$http_x_forwarded_host;
+        proxy_set_header Upgrade           \$http_upgrade;
+        proxy_set_header Connection        \$http_connection;
+        proxy_buffering    off;
+        proxy_read_timeout 300s;
+    }
+}
+EOF
+}
+
+# Never build on the server, publish no ports, mount the socket into the web service.
+write_override() { # <dir> <services>
+    local s
+    {
+        echo "# generated by preview, do not edit"
+        echo "services:"
+        while read -r s; do
+            [[ -n $s ]] || continue
+            echo "  $s:"
+            echo "    build: !reset null"
+            echo "    ports: !reset []"
+            echo "    restart: unless-stopped"
+            if [[ $s == "$PREVIEW_WEB_SERVICE" ]]; then
+                echo "    volumes:"
+                echo "      - $1/sock:/sock"
+                echo "      - $1/socket.conf:/etc/nginx/conf.d/zz-preview-socket.conf:ro"
+            fi
+        done <<<"$2"
+    } >"$1/override.yml"
+}
+
+cmd_deploy() {
+    [[ $# -eq 2 ]] || die "usage: preview deploy <repo> <branch>   (tar.gz on stdin)"
+    local name dir services img old_images=""
+    name=$(instance_name "$1" "$2"); dir=$PREVIEW_ROOT/$name
+
+    mkdir -p "$dir/sock"; chmod 755 "$dir" "$dir/sock"
+    exec 9>"$dir/.lock"; flock 9
+
+    rootrm "$dir/src.new"; mkdir "$dir/src.new"
+    tar -xzf - -C "$dir/src.new"
+    [[ -f $dir/src.new/$COMPOSE_FILE ]] || die "no $COMPOSE_FILE in this branch"
+
+    set_env "$1" "$2" "$name"
+    [[ -d $PREVIEW_CONFIG ]] || echo "note: no config directory $PREVIEW_CONFIG" >&2
+    services=$(compose "$name" "$dir/src.new" 0 config --services)
+    grep -qx "$PREVIEW_WEB_SERVICE" <<<"$services" || die "$COMPOSE_FILE has no '$PREVIEW_WEB_SERVICE' service"
+
+    # Pull first, while the old version keeps running. If this fails, nothing changes.
+    while read -r img; do
+        [[ -n $img ]] || continue
+        docker pull -q "$img" >/dev/null || die "cannot pull '$img' (not built in CI, or missing 'docker login'?)"
+    done < <(compose "$name" "$dir/src.new" 0 config --images)
+
+    # Stop the old version; volumes are kept, so data survives a redeploy.
+    if exists "$name"; then
+        old_images=$(dc "$name" images -q 2>/dev/null | sort -u || true)
+        dc "$name" down --remove-orphans || true
+    fi
+
+    rootrm "$dir/src"; mv "$dir/src.new" "$dir/src"
+    printf '%s\n%s\n' "$1" "$2" >"$dir/.meta"
+    write_socket_conf "$dir"
+    write_override "$dir" "$services"
+    rm -f "$dir/sock/nginx.sock"
+
+    # Password protection: only if the repo's config directory has an htpasswd file.
+    if [[ -f $PREVIEW_CONFIG/htpasswd ]]; then
+        install -m 644 "$PREVIEW_CONFIG/htpasswd" "$dir/htpasswd"
+    else
+        rm -f "$dir/htpasswd"
+    fi
+
+    dc "$name" up -d --no-build --pull never --remove-orphans
+    touch "$dir/.deployed"
+
+    # Remove images of the previous version (fails harmlessly if still in use).
+    [[ -n $old_images ]] && xargs docker rmi <<<"$old_images" >/dev/null 2>&1 || true
+
+    local i
+    for i in {1..30}; do [[ -S $dir/sock/nginx.sock ]] && break; sleep 1; done
+    [[ -S $dir/sock/nginx.sock ]] || echo "warning: no socket after 30s, check 'preview logs $1 $2'" >&2
+
+    echo "$PREVIEW_URL"
+}
+
+remove_instance() {
+    local name=$1 dir=$PREVIEW_ROOT/$1 imgs=""
+    [[ -d $dir ]] || { echo "not found: $name" >&2; return 0; }
+    exec 9>"$dir/.lock"; flock 9
+    if exists "$name"; then
+        imgs=$(dc "$name" images -q 2>/dev/null | sort -u || true)
+        dc "$name" down -v --remove-orphans || true
+    fi
+    exec 9>&-
+    rootrm "$dir"
+    [[ -n $imgs ]] && xargs docker rmi <<<"$imgs" >/dev/null 2>&1 || true
+    echo "removed: $name"
+}
+
+cmd_remove() {
+    local d
+    if [[ $# -eq 1 && $1 == --all ]]; then
+        for d in "$PREVIEW_ROOT"/*/; do remove_instance "$(basename "$d")"; done
+    elif [[ $# -eq 1 && $1 != -* ]]; then
+        [[ -n $(slug "$1") ]] || die "invalid repo"
+        for d in "$PREVIEW_ROOT/$(slug "$1")--"*/; do remove_instance "$(basename "$d")"; done
+    elif [[ $# -eq 2 ]]; then
+        remove_instance "$(instance_name "$1" "$2")"
+    else
+        die "usage: preview remove <repo> [<branch>] | --all"
+    fi
+}
+
+cmd_list() {
+    local d name n when lock
+    for d in "$PREVIEW_ROOT"/*/; do
+        name=$(basename "$d")
+        n=0; exists "$name" && n=$(dc "$name" ps -q 2>/dev/null | wc -l)
+        when=-; [[ -f $d.deployed ]] && when=$(date -r "$d.deployed" '+%F %H:%M')
+        lock=" "; [[ -f ${d}htpasswd ]] && lock="*"
+        printf '%-45s %s %3s containers %s https://%s\n' "$name" "$when" "$n" "$lock" "$(host_for "$name")"
+    done
+    echo "(* = password protected)"
+}
+
+cmd_logs() {
+    [[ $# -eq 2 ]] || die "usage: preview logs <repo> <branch>"
+    dc "$(instance_name "$1" "$2")" logs --tail=200
+}
+
+cmd_prune() {
+    local days=${1:-14} d
+    [[ $days =~ ^[0-9]+$ ]] || die "usage: preview prune [days]"
+    for d in "$PREVIEW_ROOT"/*/; do
+        [[ -f $d.deployed && -n $(find "$d.deployed" -mtime +"$days") ]] && remove_instance "$(basename "$d")"
+    done
+    return 0
+}
+
+cmd_nginx_config() {
+    [[ -n ${PREVIEW_SSL_CERT:-} && -n ${PREVIEW_SSL_KEY:-} ]] || die "set PREVIEW_SSL_CERT and PREVIEW_SSL_KEY"
+    local re=${PREVIEW_HOST//./\\.}
+    local re_any=${re/\{name\}/[a-z0-9-]+} re_name=${re/\{name\}/(?<preview>[a-z0-9-]+)}
+    cat <<EOF
+# Generated by 'preview nginx-config'. Install once, e.g. /etc/nginx/sites-enabled/preview.conf
+# Serves $PREVIEW_HOST from the unix socket $PREVIEW_ROOT/{name}/sock/nginx.sock.
+# A preview asks for a password when $PREVIEW_ROOT/{name}/htpasswd exists.
+
+map \$http_upgrade \$preview_connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name ~^$re_any\$;
+    return 301 https://\$host\$request_uri;
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    http2 on;
+
+    # Only a-z, 0-9 and '-' can match, so the paths below cannot escape $PREVIEW_ROOT.
+    server_name ~^$re_name\$;
+
+    ssl_certificate     $PREVIEW_SSL_CERT;
+    ssl_certificate_key $PREVIEW_SSL_KEY;
+
+    set \$preview_auth off;
+    if (-f $PREVIEW_ROOT/\$preview/htpasswd) {
+        set \$preview_auth "Preview";
+    }
+    auth_basic           \$preview_auth;
+    auth_basic_user_file $PREVIEW_ROOT/\$preview/htpasswd;
+
+    client_max_body_size 100m;
+
+    location / {
+        proxy_pass http://unix:$PREVIEW_ROOT/\$preview/sock/nginx.sock;
+        proxy_http_version 1.1;
+        proxy_set_header Host              \$host;
+        proxy_set_header X-Forwarded-For   \$proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto https;
+        proxy_set_header X-Forwarded-Host  \$host;
+        proxy_set_header Upgrade           \$http_upgrade;
+        proxy_set_header Connection        \$preview_connection_upgrade;
+        proxy_set_header Authorization     "";   # don't pass basic auth to the app
+        proxy_read_timeout 300s;
+    }
+
+    error_page 502 = @preview_down;
+    location @preview_down {
+        default_type text/plain;
+        return 502 "This preview is not running (or still starting).\n";
+    }
+}
+EOF
+}
+
+# For authorized_keys: restrict,command="/usr/local/bin/preview ssh" ssh-ed25519 ...
+cmd_ssh() {
+    set -f
+    # shellcheck disable=SC2086
+    set -- ${SSH_ORIGINAL_COMMAND:-}
+    set +f
+    case "${1:-}" in
+        deploy) [[ $# -eq 3 ]] || die "usage: deploy <repo> <branch>"; cmd_deploy "$2" "$3" ;;
+        remove) [[ $# -eq 3 ]] || die "usage: remove <repo> <branch>"; cmd_remove "$2" "$3" ;;
+        *)      die "not allowed: ${1:-}" ;;
+    esac
+}
+
+case "${1:-}" in
+    deploy|remove|list|logs|prune|ssh|nginx-config) check_host ;;
+esac
+case "${1:-}" in
+    deploy)       shift; cmd_deploy "$@" ;;
+    remove)       shift; cmd_remove "$@" ;;
+    list)         cmd_list ;;
+    logs)         shift; cmd_logs "$@" ;;
+    prune)        shift; cmd_prune "$@" ;;
+    nginx-config) cmd_nginx_config ;;
+    ssh)          cmd_ssh ;;
+    *)            sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+esac
