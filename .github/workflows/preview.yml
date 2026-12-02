@@ -2,7 +2,9 @@
 # It does not build anything: the images must already be in a registry, built by
 # the app's own CI. See examples/ci.yml.
 #
-# On push:   send compose.preview.yml to the server: preview deploy <repo> <branch> <sha>
+# On push:   send compose.preview.yml to the server: preview deploy <repo> <branch> <sha>,
+#            then link the URL from the commit as a status named 'preview' (needs statuses: write
+#            in the calling job; without it the link is skipped with a warning)
 # On delete: preview remove <repo> <branch>
 name: preview
 
@@ -57,10 +59,17 @@ jobs:
 
       - name: Deploy preview
         if: github.event_name != 'delete'
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           [ -f compose.preview.yml ] || { echo "::error::no compose.preview.yml in this branch"; exit 1; }
           tar -czf - compose.preview.yml \
             | ssh -i ~/.ssh/preview_key "$HOST" deploy "$REPO" "$BRANCH" "$SHA" \
             | tee /tmp/out
-          echo "### Preview: $(tail -n1 /tmp/out)" >> "$GITHUB_STEP_SUMMARY"
+          url=$(tail -n1 /tmp/out)
+          echo "### Preview: $url" >> "$GITHUB_STEP_SUMMARY"
+          # A 'preview' line with a Details link next to the checks of the pull request.
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state=success -f context=preview \
+            -f target_url="$url" -f description="Open ${url#https://}" >/dev/null \
+            || echo "::warning::no preview link on the commit (give the calling job 'statuses: write')"

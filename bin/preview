@@ -9,9 +9,12 @@
 #   preview list                     show all previews
 #   preview logs <repo> <branch>     show recent logs
 #   preview prune [days]             remove previews not deployed for N days (default 14)
-#   preview nginx-config             print the host nginx config (install once)
+#   preview dump <repo> <branch>     dump an instance's data (the repo's 'dump' command)
+#   preview nginx-config             print the host nginx config (install once per version)
 #   preview ssh                      forced command for the CI key (allows deploy/remove only)
 #
+# A branch listed in $PREVIEW_CONFIG_DIR/<repo>/environments is an environment: it also gets
+# a fixed hostname, is dumped before every deploy and is never pruned or removed by CI.
 # Settings are read from $PREVIEW_ENV (default /etc/preview.env), see examples/preview.env.
 set -euo pipefail
 shopt -s nullglob
@@ -25,6 +28,9 @@ PREVIEW_CONFIG_DIR=${PREVIEW_CONFIG_DIR:-/srv/preview-config}  # per repo: .env,
 PREVIEW_WEB_SERVICE=${PREVIEW_WEB_SERVICE:-nginx}            # compose service that serves HTTP
 PREVIEW_WEB_PORT=${PREVIEW_WEB_PORT:-80}                     # port that service listens on
 PREVIEW_HELPER_IMAGE=${PREVIEW_HELPER_IMAGE:-alpine}         # used to delete root-owned files
+PREVIEW_ENV_HOST=${PREVIEW_ENV_HOST:-}                       # e.g. {name}.example.com; empty: no environments
+PREVIEW_BACKUP_ROOT=${PREVIEW_BACKUP_ROOT:-/srv/preview-backups}  # dumps, one directory per instance
+PREVIEW_KEEP_DUMPS=${PREVIEW_KEEP_DUMPS:-14}                 # newest dumps kept per instance
 
 COMPOSE_FILE=compose.preview.yml
 
@@ -34,17 +40,23 @@ die() { echo "preview: $*" >&2; exit 1; }
 # "--", so "--" unambiguously separates repo and branch.
 slug() { printf '%s' "$1" | tr '[:upper:]' '[:lower:]' | sed -E 's/[^a-z0-9]+/-/g; s/^-+//; s/-+$//'; }
 
-# PREVIEW_HOST must contain {name} exactly once, inside one DNS label.
+# A host pattern must contain {name} exactly once, inside one DNS label.
+# Prints how long {name} may be: 63 minus the characters that share its label.
+name_max() { # <pattern> <setting name>
+    [[ $1 =~ ^[a-z0-9.-]*\{name\}[a-z0-9.-]*$ ]] \
+        || die "$2 must contain {name} once, plus only a-z, 0-9, '.' and '-'"
+    local before=${1%%\{name\}*}; before=${before##*.}
+    local after=${1#*\{name\}}; after=${after%%.*}
+    echo $(( 63 - ${#before} - ${#after} ))
+}
 check_host() {
     [[ -n $PREVIEW_HOST ]] || die "PREVIEW_HOST is not set (see /etc/preview.env)"
-    [[ $PREVIEW_HOST =~ ^[a-z0-9.-]*\{name\}[a-z0-9.-]*$ ]] \
-        || die "PREVIEW_HOST must contain {name} once, plus only a-z, 0-9, '.' and '-'"
-    # characters that share the DNS label with {name}
-    local before=${PREVIEW_HOST%%\{name\}*}; before=${before##*.}
-    local after=${PREVIEW_HOST#*\{name\}}; after=${after%%.*}
-    NAME_MAX=$(( 63 - ${#before} - ${#after} ))
+    NAME_MAX=$(name_max "$PREVIEW_HOST" PREVIEW_HOST)
+    ENV_NAME_MAX=0
+    [[ -z $PREVIEW_ENV_HOST ]] || ENV_NAME_MAX=$(name_max "$PREVIEW_ENV_HOST" PREVIEW_ENV_HOST)
 }
 host_for() { printf '%s' "${PREVIEW_HOST/\{name\}/$1}"; }
+env_host_for() { printf '%s' "${PREVIEW_ENV_HOST/\{name\}/$1}"; }
 
 # <repo>--<branch>, shortened (with a hash) so that the DNS label stays <= 63 chars.
 instance_name() {
@@ -61,10 +73,43 @@ instance_name() {
     printf '%s' "$name"
 }
 
+# Environments: $PREVIEW_CONFIG_DIR/<repo>/environments has lines '<branch> <label>'.
+# The label is the fixed hostname's {name} and a symlink $PREVIEW_ROOT/<label> -> <instance>,
+# which nginx follows. A label never contains '--' and an instance name always does, so they
+# can't collide. Loops over "$PREVIEW_ROOT"/*/ skip these symlinks.
+
+env_label() { # <repo> <branch>: prints the label, or nothing for a preview
+    local file b l
+    file=$PREVIEW_CONFIG_DIR/$(slug "$1")/environments
+    [[ -f $file ]] || return 0
+    while read -r b l _; do
+        [[ $b == "$2" ]] || continue
+        [[ -n $PREVIEW_ENV_HOST ]] || die "$file lists '$2', but PREVIEW_ENV_HOST is not set"
+        [[ $l =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]] \
+            || die "invalid label '$l' in $file (a-z, 0-9 and single dashes only)"
+        (( ${#l} <= ENV_NAME_MAX )) || die "label too long for PREVIEW_ENV_HOST: $l"
+        printf '%s' "$l"; return 0
+    done < <(grep -v -e '^[[:space:]]*#' "$file")
+}
+
+env_link_of() { # <instance>: prints the label of the environment that points at it
+    local link
+    for link in "$PREVIEW_ROOT"/*; do
+        [[ -L $link && $(readlink "$link") == "$1" ]] && { basename "$link"; return 0; }
+    done
+    return 1
+}
+
 # Variables available in compose.preview.yml
 set_env() { # <repo> <branch> <name> [<sha>]
     export PREVIEW_REPO=$1 PREVIEW_BRANCH=$2 PREVIEW_NAME=$3 PREVIEW_SHA=${4:-}
-    PREVIEW_URL="https://$(host_for "$3")"; export PREVIEW_URL
+    local label
+    if label=$(env_link_of "$3"); then
+        PREVIEW_URL="https://$(env_host_for "$label")"
+    else
+        PREVIEW_URL="https://$(host_for "$3")"
+    fi
+    export PREVIEW_URL
     PREVIEW_CONFIG="$PREVIEW_CONFIG_DIR/$(slug "$1")"; export PREVIEW_CONFIG
 }
 
@@ -86,6 +131,7 @@ dc() {
     compose "$1" "$PREVIEW_ROOT/$1/src" 1 "${@:2}"
 }
 exists() { [[ -f $PREVIEW_ROOT/$1/.meta && -d $PREVIEW_ROOT/$1/src ]]; }
+meta_branch() { sed -n 2p "$PREVIEW_ROOT/$1/.meta"; }
 
 # Containers often write root-owned files into mounts, so delete through docker.
 rootrm() {
@@ -137,11 +183,49 @@ write_override() { # <dir> <services>
     } >"$1/override.yml"
 }
 
+# Dump an instance with the repo's 'dump' file: one line of compose arguments whose stdout
+# is the dump, e.g. 'exec -T db pg_dump -U app -Fc app' (split on spaces, no quoting).
+# Prints the dump file; nothing if the repo has no dump file or nothing is running.
+dump_instance() { # <instance>   (caller holds the instance lock)
+    local repo branch sha="" conf line args dir file files
+    [[ $PREVIEW_KEEP_DUMPS =~ ^[1-9][0-9]*$ ]] || die "PREVIEW_KEEP_DUMPS must be a positive number"
+    { read -r repo; read -r branch; read -r sha || true; } <"$PREVIEW_ROOT/$1/.meta"
+    conf=$PREVIEW_CONFIG_DIR/$(slug "$repo")/dump
+    [[ -f $conf ]] || { echo "note: no $conf, nothing dumped" >&2; return 0; }
+    line=$(grep -v -e '^[[:space:]]*#' -e '^[[:space:]]*$' "$conf" | head -n 1 || true)
+    read -r -a args <<<"$line"
+    (( ${#args[@]} )) || die "$conf is empty"
+    local running
+    running=$(dc "$1" ps -q) || die "cannot tell whether $1 is running"
+    [[ -n $running ]] || { echo "note: $1 is not running, nothing dumped" >&2; return 0; }
+
+    dir=$PREVIEW_BACKUP_ROOT/$1
+    mkdir -p "$dir"; chmod 700 "$dir"
+    file=$dir/$(date -u +%Y%m%dT%H%M%SZ)-${sha:-unknown}.dump
+    if ! dc "$1" "${args[@]}" >"$file.part" || [[ ! -s $file.part ]]; then
+        rm -f "$file.part"
+        return 1
+    fi
+    mv "$file.part" "$file"
+
+    # Keep the newest PREVIEW_KEEP_DUMPS; the names sort by time.
+    files=("$dir"/*.dump)
+    (( ${#files[@]} <= PREVIEW_KEEP_DUMPS )) || rm -f -- "${files[@]:0:${#files[@]}-PREVIEW_KEEP_DUMPS}"
+    echo "$file"
+}
+
 cmd_deploy() {
     [[ $# -eq 2 || $# -eq 3 ]] || die "usage: preview deploy <repo> <branch> [<sha>]   (tar.gz on stdin)"
     [[ -z ${3:-} || $3 =~ ^[0-9a-f]{7,40}$ ]] || die "invalid commit sha: $3"
-    local name dir services img old_images=""
+    local name dir services img label old_label old_images=""
     name=$(instance_name "$1" "$2"); dir=$PREVIEW_ROOT/$name
+    if exists "$name" && [[ $(meta_branch "$name") != "$2" ]]; then
+        die "$name belongs to branch '$(meta_branch "$name")', not '$2' (same name after cleanup)"
+    fi
+    label=$(env_label "$1" "$2")
+    if [[ -n $label && -e $PREVIEW_ROOT/$label && $(readlink "$PREVIEW_ROOT/$label") != "$name" ]]; then
+        die "environment '$label' already belongs to $(readlink "$PREVIEW_ROOT/$label")"
+    fi
 
     mkdir -p "$dir/sock"; chmod 755 "$dir" "$dir/sock"
     exec 9>"$dir/.lock"; flock 9
@@ -161,6 +245,12 @@ cmd_deploy() {
         docker pull -q "$img" >/dev/null || die "cannot pull '$img' (not pushed yet, or missing 'docker login' for a private registry?)"
     done < <(compose "$name" "$dir/src.new" 0 config --images)
 
+    # An environment is dumped first, while the old version still runs. If that fails,
+    # nothing changes.
+    if [[ -n $label ]] && exists "$name"; then
+        dump_instance "$name" >&2 || die "dump failed; $name keeps running the old version"
+    fi
+
     # Stop the old version; volumes are kept, so data survives a redeploy.
     if exists "$name"; then
         old_images=$(dc "$name" images -q 2>/dev/null | sort -u || true)
@@ -172,6 +262,11 @@ cmd_deploy() {
     write_socket_conf "$dir"
     write_override "$dir" "$services"
     rm -f "$dir/sock/nginx.sock"
+
+    # The environment's hostname: a symlink, made or moved before 'up' sets PREVIEW_URL.
+    old_label=$(env_link_of "$name" || true)
+    [[ -n $old_label && $old_label != "$label" ]] && rm -f "$PREVIEW_ROOT/$old_label"
+    [[ -n $label ]] && ln -sfn "$name" "$PREVIEW_ROOT/$label"
 
     # Password protection: only if the repo's config directory has an htpasswd file.
     if [[ -f $PREVIEW_CONFIG/htpasswd ]]; then
@@ -186,17 +281,26 @@ cmd_deploy() {
     # Remove images of the previous version (fails harmlessly if still in use).
     [[ -n $old_images ]] && xargs docker rmi <<<"$old_images" >/dev/null 2>&1 || true
 
-    local i
-    for i in {1..30}; do [[ -S $dir/sock/nginx.sock ]] && break; sleep 1; done
+    for _ in {1..30}; do [[ -S $dir/sock/nginx.sock ]] && break; sleep 1; done
     [[ -S $dir/sock/nginx.sock ]] || echo "warning: no socket after 30s, check 'preview logs $1 $2'" >&2
 
     echo "$PREVIEW_URL"
 }
 
-remove_instance() {
-    local name=$1 dir=$PREVIEW_ROOT/$1 imgs=""
+remove_instance() { # <name> [--keep-environment]
+    local name=$1 dir=$PREVIEW_ROOT/$1 imgs="" label
+    [[ $name == *--* && $name != */* ]] || die "invalid instance name: '$name'"
     [[ -d $dir ]] || { echo "not found: $name" >&2; return 0; }
     exec 9>"$dir/.lock"; flock 9
+    # Checked under the lock: a deploy may be turning this instance into an environment.
+    if label=$(env_link_of "$name"); then
+        if [[ ${2:-} == --keep-environment ]]; then
+            exec 9>&-
+            echo "kept: $name is an environment (preview remove <repo> <branch> removes it)" >&2
+            return 0
+        fi
+        rm -f "$PREVIEW_ROOT/$label"
+    fi
     if exists "$name"; then
         imgs=$(dc "$name" images -q 2>/dev/null | sort -u || true)
         dc "$name" down -v --remove-orphans || true
@@ -207,54 +311,85 @@ remove_instance() {
     echo "removed: $name"
 }
 
+# Removes a preview; an environment is kept (only 'remove <repo> <branch>' removes one).
+remove_preview() { remove_instance "$1" --keep-environment; }
+
 cmd_remove() {
     local d
     if [[ $# -eq 1 && $1 == --all ]]; then
-        for d in "$PREVIEW_ROOT"/*/; do remove_instance "$(basename "$d")"; done
+        for d in "$PREVIEW_ROOT"/*/; do [[ -L ${d%/} ]] || remove_preview "$(basename "$d")"; done
     elif [[ $# -eq 1 && $1 != -* ]]; then
         [[ -n $(slug "$1") ]] || die "invalid repo"
-        for d in "$PREVIEW_ROOT/$(slug "$1")--"*/; do remove_instance "$(basename "$d")"; done
+        for d in "$PREVIEW_ROOT/$(slug "$1")--"*/; do remove_preview "$(basename "$d")"; done
     elif [[ $# -eq 2 ]]; then
-        remove_instance "$(instance_name "$1" "$2")"
+        local name
+        name=$(instance_name "$1" "$2")
+        remove_instance "$name"
     else
         die "usage: preview remove <repo> [<branch>] | --all"
     fi
 }
 
 cmd_list() {
-    local d name n when lock
+    local d name n when lock label env
     for d in "$PREVIEW_ROOT"/*/; do
+        [[ -L ${d%/} ]] && continue
         name=$(basename "$d")
         n=0; exists "$name" && n=$(dc "$name" ps -q 2>/dev/null | wc -l)
         when=-; [[ -f $d.deployed ]] && when=$(date -r "$d.deployed" '+%F %H:%M')
         lock=" "; [[ -f ${d}htpasswd ]] && lock="*"
-        printf '%-45s %s %3s containers %s https://%s\n' "$name" "$when" "$n" "$lock" "$(host_for "$name")"
+        env=""; label=$(env_link_of "$name") && env=" https://$(env_host_for "$label")"
+        printf '%-45s %s %3s containers %s https://%s%s\n' "$name" "$when" "$n" "$lock" "$(host_for "$name")" "$env"
     done
     echo "(* = password protected)"
 }
 
 cmd_logs() {
     [[ $# -eq 2 ]] || die "usage: preview logs <repo> <branch>"
-    dc "$(instance_name "$1" "$2")" logs --tail=200
+    local name
+    name=$(instance_name "$1" "$2")
+    exists "$name" || die "not found: $name"
+    dc "$name" logs --tail=200
 }
 
 cmd_prune() {
     local days=${1:-14} d
     [[ $days =~ ^[0-9]+$ ]] || die "usage: preview prune [days]"
     for d in "$PREVIEW_ROOT"/*/; do
-        [[ -f $d.deployed && -n $(find "$d.deployed" -mtime +"$days") ]] && remove_instance "$(basename "$d")"
+        [[ -L ${d%/} ]] && continue
+        [[ -f $d.deployed && -n $(find "$d.deployed" -mtime +"$days") ]] && remove_preview "$(basename "$d")"
     done
     return 0
 }
 
+cmd_dump() {
+    [[ $# -eq 2 ]] || die "usage: preview dump <repo> <branch>"
+    local name file
+    name=$(instance_name "$1" "$2")
+    exists "$name" || die "not found: $name"
+    exec 9>"$PREVIEW_ROOT/$name/.lock"; flock 9
+    file=$(dump_instance "$name") || die "dump failed: $name"
+    [[ -n $file ]] || die "nothing dumped: $name"
+    echo "$file"
+}
+
 cmd_nginx_config() {
     [[ -n ${PREVIEW_SSL_CERT:-} && -n ${PREVIEW_SSL_KEY:-} ]] || die "set PREVIEW_SSL_CERT and PREVIEW_SSL_KEY"
-    local re=${PREVIEW_HOST//./\\.}
-    local re_any=${re/\{name\}/[a-z0-9-]+} re_name=${re/\{name\}/(?<preview>[a-z0-9-]+)}
+    local re=${PREVIEW_HOST//./\\.} env_re names_any names
+    names_any="~^${re/\{name\}/[a-z0-9-]+}\$"
+    names="~^${re/\{name\}/(?<preview>[a-z0-9-]+)}\$"
+    # Environments: a label has no '--', so it never matches a preview name and vice versa.
+    if [[ -n $PREVIEW_ENV_HOST ]]; then
+        env_re=${PREVIEW_ENV_HOST//./\\.}
+        names_any+=" ~^${env_re/\{name\}/[a-z0-9]+(?:-[a-z0-9]+)*}\$"
+        names+=$'\n                '"~^${env_re/\{name\}/(?<preview>[a-z0-9]+(?:-[a-z0-9]+)*)}\$"
+    fi
     cat <<EOF
-# Generated by 'preview nginx-config'. Install once, e.g. /etc/nginx/sites-enabled/preview.conf
-# Serves $PREVIEW_HOST from the unix socket $PREVIEW_ROOT/{name}/sock/nginx.sock.
-# A preview asks for a password when $PREVIEW_ROOT/{name}/htpasswd exists.
+# Generated by 'preview nginx-config'. Install it, and reload nginx, once per version of preview.
+# Serves $PREVIEW_HOST${PREVIEW_ENV_HOST:+ and $PREVIEW_ENV_HOST} from the unix socket
+# $PREVIEW_ROOT/{name}/sock/nginx.sock (for an environment, {name} is a symlink to its instance).
+# A site asks for a password when $PREVIEW_ROOT/{name}/htpasswd exists.
+# One certificate must cover both host patterns.
 
 map \$http_upgrade \$preview_connection_upgrade {
     default upgrade;
@@ -264,7 +399,7 @@ map \$http_upgrade \$preview_connection_upgrade {
 server {
     listen 80;
     listen [::]:80;
-    server_name ~^$re_any\$;
+    server_name $names_any;
     return 301 https://\$host\$request_uri;
 }
 
@@ -274,7 +409,7 @@ server {
     http2 on;
 
     # Only a-z, 0-9 and '-' can match, so the paths below cannot escape $PREVIEW_ROOT.
-    server_name ~^$re_name\$;
+    server_name $names;
 
     ssl_certificate     $PREVIEW_SSL_CERT;
     ssl_certificate_key $PREVIEW_SSL_KEY;
@@ -310,6 +445,17 @@ server {
 EOF
 }
 
+# CI removes a deleted branch's preview: never an environment, never another branch's instance.
+cmd_ssh_remove() { # <repo> <branch>
+    local name
+    name=$(instance_name "$1" "$2")
+    if exists "$name" && [[ $(meta_branch "$name") != "$2" ]]; then
+        echo "kept: $name belongs to branch '$(meta_branch "$name")'" >&2
+        return 0
+    fi
+    remove_preview "$name"
+}
+
 # For authorized_keys: restrict,command="/usr/local/bin/preview ssh" ssh-ed25519 ...
 cmd_ssh() {
     set -f
@@ -318,13 +464,13 @@ cmd_ssh() {
     set +f
     case "${1:-}" in
         deploy) [[ $# -eq 3 || $# -eq 4 ]] || die "usage: deploy <repo> <branch> [<sha>]"; cmd_deploy "${@:2}" ;;
-        remove) [[ $# -eq 3 ]] || die "usage: remove <repo> <branch>"; cmd_remove "$2" "$3" ;;
+        remove) [[ $# -eq 3 ]] || die "usage: remove <repo> <branch>"; cmd_ssh_remove "$2" "$3" ;;
         *)      die "not allowed: ${1:-}" ;;
     esac
 }
 
 case "${1:-}" in
-    deploy|remove|list|logs|prune|ssh|nginx-config) check_host ;;
+    deploy|remove|list|logs|prune|dump|ssh|nginx-config) check_host ;;
 esac
 case "${1:-}" in
     deploy)       shift; cmd_deploy "$@" ;;
@@ -332,7 +478,8 @@ case "${1:-}" in
     list)         cmd_list ;;
     logs)         shift; cmd_logs "$@" ;;
     prune)        shift; cmd_prune "$@" ;;
+    dump)         shift; cmd_dump "$@" ;;
     nginx-config) cmd_nginx_config ;;
     ssh)          cmd_ssh ;;
-    *)            sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'; exit 1 ;;
+    *)            awk 'NR > 1 && /^#/ { sub(/^# ?/, ""); print; next } NR > 1 { exit }' "$0"; exit 1 ;;
 esac
