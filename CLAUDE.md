@@ -1,0 +1,140 @@
+# CLAUDE.md
+
+Context for working on this repository. User-facing docs are in README.md; this file explains
+**why** things are the way they are, what bit us, and how to test.
+
+## What this is
+
+Branch preview environments on a single VPS that already runs production sites behind nginx.
+A GitHub workflow in the app repo tells the server "deploy branch X at commit Y"; the server
+pulls the images and starts them with Docker Compose. Hard requirements from the author:
+
+- **nginx is never reloaded** after the one-time setup (production sites share the server), except
+  once when installing a version that changes `nginx-config`. Never per app, branch or environment.
+- **Nothing is built on the server.** Images come from a registry, built by the app's own CI.
+- **Nothing app-specific is configured on the server**, except an optional per-repo config dir.
+- Keep it simple: one Bash script, one small reusable workflow, one nginx server block.
+
+## Layout
+
+- `bin/preview`: the whole server side (deploy, remove, list, logs, prune, dump, nginx-config, ssh).
+- `.github/workflows/preview.yml`: reusable workflow (`on: workflow_call`). It does not run in
+  this repo itself. App repos call it after their own build job. It only does SSH: it sends
+  `compose.preview.yml` and runs `deploy <repo> <branch> <sha>`, or `remove` on branch delete.
+- `examples/`: `ci.yml` (build + preview job), `ci-inline.yml` (same without the reusable
+  workflow), `compose.preview.yml`, `preview.env` (server settings).
+
+## Design decisions and why
+
+- **Unix sockets instead of Traefik or a generated nginx config.** The host nginx has one regex
+  `server_name` that captures `{name}` and proxies to `$PREVIEW_ROOT/$preview/sock/nginx.sock`.
+  A new preview is just a new socket file, so no reload is needed. Traefik was considered:
+  it needs the Docker socket (root-equivalent) and is an extra daemon. Generating nginx confs
+  per deploy would need reloads and sudo.
+- **Socket via an extra server block in the app's own nginx container.** The script writes
+  `socket.conf` (listen on `/sock/nginx.sock`, proxy to `127.0.0.1:$PREVIEW_WEB_PORT`) and mounts
+  it into `conf.d/`. The app's own nginx config stays untouched. nginx creates unix sockets with
+  mode 0666, so the host nginx (`www-data`) can connect without permission tricks.
+- **Generated compose override** (`override.yml` per preview): `build: !reset null`,
+  `ports: !reset []`, `restart: unless-stopped` for every service, and the socket mounts for the
+  web service. This lets one VPS run many branches without port clashes.
+- **Names are `<repo>--<branch>`.** `slug()` turns every run of non-alphanumerics into one dash,
+  so a slug never contains `--`, which makes `--` an unambiguous separator (needed for
+  `preview remove <repo>`). Names are shortened with a hash so the DNS label stays at most 63 chars,
+  taking into account any characters that share the label with `{name}` in `PREVIEW_HOST`.
+- **`PREVIEW_HOST` is a pattern with `{name}`**, for example `{name}.preview.example.com` or
+  `{name}-preview.example.com`. The nginx regex is derived from it.
+- **Password protection is optional, per repo.** If `$PREVIEW_CONFIG_DIR/<repo>/htpasswd` exists,
+  deploy copies it into the preview dir. nginx checks for that file per request
+  (`if (-f ...) { set $preview_auth "Preview"; }` + `auth_basic $preview_auth`), so it can be
+  turned on and off without a reload.
+- **Config per repo** in `$PREVIEW_CONFIG_DIR/<repo>/`: `.env` is used both for compose
+  interpolation (`--env-file`) and, if the app wants, as `env_file:`. Per-branch overrides were
+  deliberately left out for now (maybe later: `.env.<branch>`).
+- **Variables for compose.preview.yml:** `PREVIEW_SHA`, `PREVIEW_URL`, `PREVIEW_CONFIG`,
+  `PREVIEW_NAME`, `PREVIEW_REPO`, `PREVIEW_BRANCH`. Server settings also use the `PREVIEW_`
+  prefix but are not exported, so they don't reach compose.
+- **Deploy order:** extract to `src.new`, validate, pull all images while the old version still
+  runs (a failed pull changes nothing), then `down` (volumes kept), swap, `up --no-build --pull never`.
+- **Deleting goes through a container** (`rootrm`), because containers write root-owned files.
+- **SSH key is restricted** with `restrict,command="/usr/local/bin/preview ssh"`. `cmd_ssh`
+  splits `SSH_ORIGINAL_COMMAND` with globbing off and only allows `deploy` and `remove <repo> <branch>`.
+  The deploy user is in the `docker` group, which is effectively root, so this matters.
+- **Environments are previews with a fixed hostname, not a second mechanism.** A branch listed in
+  `$PREVIEW_CONFIG_DIR/<repo>/environments` (`<branch> <label>`) keeps its `<repo>--<branch>`
+  instance, volumes and preview hostname; `deploy` adds a symlink `$PREVIEW_ROOT/.hosts/<label>`
+  → `../<instance>`, and a second nginx block for `PREVIEW_ENV_HOST` proxies through it. So turning
+  a running preview into an environment needs no data migration, and adding one needs no reload.
+  The symlink is the single source of truth for "is an environment" (`env_link_of`).
+  Only a person on the server can make one: the CI key cannot write the config dir.
+- **Labels never contain `--`, preview names always do.** The environment regex excludes `--` and its
+  block comes first (nginx takes the first matching regex), so the two blocks can't take each
+  other's hostnames, even with overlapping patterns.
+- **Environments are only removed on purpose:** `prune`, `remove <repo>`, `remove --all` and the CI
+  `remove` go through `remove_preview`, which skips them with a note (CI gets success, so deleting
+  the branch doesn't fail a job). Only `remove <repo> <branch>` by a person removes one.
+- **One instance per branch.** Branches whose names clean up to the same slug (`Main`, `main-`) would
+  share `<repo>--main`; `deploy` and the CI `remove` refuse a branch that doesn't match `.meta`, so
+  such a branch can't overwrite or delete an environment. `remove_instance` also refuses a name
+  without `--`: an empty slug once made it delete all of `PREVIEW_ROOT`.
+- **Dump before every deploy of an environment**, database-agnostic: `$PREVIEW_CONFIG_DIR/<repo>/dump`
+  is one line of compose arguments whose stdout is the dump. It runs after the pull and before
+  `down`; a failed or empty dump stops the deploy before anything stops. Nothing running (or no
+  `dump` file): deploy without a dump, with a note, so a crashed environment can still be fixed by
+  a push. Dumps are named `<UTC time>-<old sha>.dump` so they sort by time; `PREVIEW_KEEP_DUMPS` kept.
+- **Earlier versions built images in the reusable workflow** (GHCR push, jq to extract `build:`
+  sections). That was removed on purpose: building is the app's job. Don't add it back.
+
+## Pitfalls we hit
+
+- A wildcard `server_name *.example.com` in an existing nginx config **always wins over a regex**.
+  The README tells users to check for it.
+- In nginx, `return` runs in the rewrite phase, before the access phase, so a test location with
+  `return 200` never asks for basic auth. Test auth with `proxy_pass`.
+- `docker compose config` fails when an `env_file` does not exist (it only exists on the server).
+  `config --services` does not check it; `config --no-interpolate` does not either.
+- `!reset` in compose overrides needs Compose v2.24 or newer.
+- `http2 on;` needs nginx 1.25.1 or newer.
+- A stale `nginx.sock` after a hard crash prevents nginx in that container from starting;
+  every deploy removes it first.
+
+## How to test without a server
+
+There is no test suite yet. What was used during development:
+
+- `bash -n bin/preview` for syntax.
+- **nginx end to end:** run three nginx instances with custom `-c` configs: an "app" on
+  `127.0.0.1:8081`, a "container" nginx using the generated `socket.conf` (socket path adjusted),
+  and the host config from `preview nginx-config` (self-signed cert, `[::]` and `http2` lines
+  removed when needed). Then `curl -k --noproxy '*' --resolve <host>:443:127.0.0.1 ...`.
+  Check: 200 for a public preview, 401/200 with an `htpasswd`, 502 with the
+  "not running" message for an unknown name, 301 on port 80.
+- **Compose logic:** source the functions from `bin/preview` (from `PREVIEW_HOST=` up to
+  `cmd_deploy()`), build a fake preview dir with `.meta` and `src/compose.preview.yml`, call
+  `write_override` and inspect `dc <name> config --format json` with jq (no build/ports left,
+  socket mounts present, `${PREVIEW_SHA}` and `.env` values interpolated). This needs no Docker daemon.
+- **Script logic** (deploy, dump, environments, prune, remove): a stub `docker` on `PATH` that logs
+  its calls, fakes `compose config/ps/exec/up/down` and does the helper container's `rm` itself;
+  settings in a scratch `PREVIEW_ENV` with every directory in a temp dir. Let the stub's `up` bind
+  the socket (`cd` into `sock/` first: AF_UNIX paths max out at 108 chars), or each deploy waits 30s.
+  Cases worth keeping: dump before `down`, failing/empty dump and failing `ps` stop the deploy,
+  rotation, prune/remove/CI remove keep an environment, `Main` vs `main`, an empty branch slug.
+- **ShellCheck:** `docker run --rm -v "$PWD:/mnt:ro" koalaman/shellcheck:stable /mnt/bin/preview`.
+- Not tested yet: a real run on GitHub Actions and real containers on a server.
+
+## Open items
+
+- Do one real end-to-end deploy before announcing the repo.
+- Maybe later: per-environment config (`.env`, `htpasswd`) for prod secrets; a `restore` command;
+  per-branch `.env.<branch>`, a ShellCheck/CI workflow for this repo, automated tests
+  for the nginx and compose checks above.
+
+## Conventions
+
+- Everything in the repo is in English.
+- `OWNER` in README.md and examples/ is a deliberate placeholder for the reader's own GitHub
+  user. Don't replace it with the real user.
+- `v1` is tagged and pushed. README and examples refer to `@v1` and to
+  `raw.githubusercontent.com/OWNER/branch-previews/v1/...`.
+- Keep the script dependency-free beyond bash, coreutils, flock, tar, docker.
+- Prefer the simplest solution that keeps the hard requirements above.
