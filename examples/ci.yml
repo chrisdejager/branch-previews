@@ -32,6 +32,9 @@ jobs:
     needs: build
     if: ${{ !failure() && !cancelled() }}              # also runs on delete, when build is skipped
     uses: OWNER/branch-previews/.github/workflows/preview.yml@v1   # or pin a commit SHA
+    permissions:
+      contents: read
+      statuses: write       # the 'preview' link next to the checks of a pull request
     with:
       ssh_host: ${{ vars.PREVIEW_SSH_HOST }}                # e.g. deploy@example.com
       ssh_known_hosts: ${{ vars.PREVIEW_SSH_KNOWN_HOSTS }}  # ssh-keyscan -t ed25519 example.com

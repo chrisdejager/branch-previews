@@ -74,9 +74,9 @@ instance_name() {
 }
 
 # Environments: $PREVIEW_CONFIG_DIR/<repo>/environments has lines '<branch> <label>'.
-# The label is the fixed hostname's {name}. It never contains '--' (a preview name always
-# does), so the two nginx blocks can never claim each other's hostnames.
-HOSTS_DIR=$PREVIEW_ROOT/.hosts   # <label> -> ../<instance>; nginx follows these symlinks
+# The label is the fixed hostname's {name} and a symlink $PREVIEW_ROOT/<label> -> <instance>,
+# which nginx follows. A label never contains '--' and an instance name always does, so they
+# can't collide. Loops over "$PREVIEW_ROOT"/*/ skip these symlinks.
 
 env_label() { # <repo> <branch>: prints the label, or nothing for a preview
     local file b l
@@ -94,8 +94,8 @@ env_label() { # <repo> <branch>: prints the label, or nothing for a preview
 
 env_link_of() { # <instance>: prints the label of the environment that points at it
     local link
-    for link in "$HOSTS_DIR"/*; do
-        [[ -L $link && $(readlink "$link") == "../$1" ]] && { basename "$link"; return 0; }
+    for link in "$PREVIEW_ROOT"/*; do
+        [[ -L $link && $(readlink "$link") == "$1" ]] && { basename "$link"; return 0; }
     done
     return 1
 }
@@ -223,8 +223,8 @@ cmd_deploy() {
         die "$name belongs to branch '$(meta_branch "$name")', not '$2' (same name after cleanup)"
     fi
     label=$(env_label "$1" "$2")
-    if [[ -n $label && -e $HOSTS_DIR/$label && $(readlink "$HOSTS_DIR/$label") != "../$name" ]]; then
-        die "environment '$label' already belongs to $(readlink "$HOSTS_DIR/$label")"
+    if [[ -n $label && -e $PREVIEW_ROOT/$label && $(readlink "$PREVIEW_ROOT/$label") != "$name" ]]; then
+        die "environment '$label' already belongs to $(readlink "$PREVIEW_ROOT/$label")"
     fi
 
     mkdir -p "$dir/sock"; chmod 755 "$dir" "$dir/sock"
@@ -264,10 +264,9 @@ cmd_deploy() {
     rm -f "$dir/sock/nginx.sock"
 
     # The environment's hostname: a symlink, made or moved before 'up' sets PREVIEW_URL.
-    mkdir -p "$HOSTS_DIR"; chmod 755 "$HOSTS_DIR"
     old_label=$(env_link_of "$name" || true)
-    [[ -n $old_label && $old_label != "$label" ]] && rm -f "$HOSTS_DIR/$old_label"
-    [[ -n $label ]] && ln -sfn "../$name" "$HOSTS_DIR/$label"
+    [[ -n $old_label && $old_label != "$label" ]] && rm -f "$PREVIEW_ROOT/$old_label"
+    [[ -n $label ]] && ln -sfn "$name" "$PREVIEW_ROOT/$label"
 
     # Password protection: only if the repo's config directory has an htpasswd file.
     if [[ -f $PREVIEW_CONFIG/htpasswd ]]; then
@@ -300,7 +299,7 @@ remove_instance() { # <name> [--keep-environment]
             echo "kept: $name is an environment (preview remove <repo> <branch> removes it)" >&2
             return 0
         fi
-        rm -f "$HOSTS_DIR/$label"
+        rm -f "$PREVIEW_ROOT/$label"
     fi
     if exists "$name"; then
         imgs=$(dc "$name" images -q 2>/dev/null | sort -u || true)
@@ -318,7 +317,7 @@ remove_preview() { remove_instance "$1" --keep-environment; }
 cmd_remove() {
     local d
     if [[ $# -eq 1 && $1 == --all ]]; then
-        for d in "$PREVIEW_ROOT"/*/; do remove_preview "$(basename "$d")"; done
+        for d in "$PREVIEW_ROOT"/*/; do [[ -L ${d%/} ]] || remove_preview "$(basename "$d")"; done
     elif [[ $# -eq 1 && $1 != -* ]]; then
         [[ -n $(slug "$1") ]] || die "invalid repo"
         for d in "$PREVIEW_ROOT/$(slug "$1")--"*/; do remove_preview "$(basename "$d")"; done
@@ -334,6 +333,7 @@ cmd_remove() {
 cmd_list() {
     local d name n when lock label env
     for d in "$PREVIEW_ROOT"/*/; do
+        [[ -L ${d%/} ]] && continue
         name=$(basename "$d")
         n=0; exists "$name" && n=$(dc "$name" ps -q 2>/dev/null | wc -l)
         when=-; [[ -f $d.deployed ]] && when=$(date -r "$d.deployed" '+%F %H:%M')
@@ -356,6 +356,7 @@ cmd_prune() {
     local days=${1:-14} d
     [[ $days =~ ^[0-9]+$ ]] || die "usage: preview prune [days]"
     for d in "$PREVIEW_ROOT"/*/; do
+        [[ -L ${d%/} ]] && continue
         [[ -f $d.deployed && -n $(find "$d.deployed" -mtime +"$days") ]] && remove_preview "$(basename "$d")"
     done
     return 0
@@ -372,14 +373,33 @@ cmd_dump() {
     echo "$file"
 }
 
-# The two server blocks (port 80 redirect, port 443) for one host pattern.
-nginx_blocks() { # <regex without capture> <regex with (?<preview>...)> <root> <cert> <key> <kind>
+cmd_nginx_config() {
+    [[ -n ${PREVIEW_SSL_CERT:-} && -n ${PREVIEW_SSL_KEY:-} ]] || die "set PREVIEW_SSL_CERT and PREVIEW_SSL_KEY"
+    local re=${PREVIEW_HOST//./\\.} env_re names_any names
+    names_any="~^${re/\{name\}/[a-z0-9-]+}\$"
+    names="~^${re/\{name\}/(?<preview>[a-z0-9-]+)}\$"
+    # Environments: a label has no '--', so it never matches a preview name and vice versa.
+    if [[ -n $PREVIEW_ENV_HOST ]]; then
+        env_re=${PREVIEW_ENV_HOST//./\\.}
+        names_any+=" ~^${env_re/\{name\}/[a-z0-9]+(?:-[a-z0-9]+)*}\$"
+        names+=$'\n                '"~^${env_re/\{name\}/(?<preview>[a-z0-9]+(?:-[a-z0-9]+)*)}\$"
+    fi
     cat <<EOF
+# Generated by 'preview nginx-config'. Install it, and reload nginx, once per version of preview.
+# Serves $PREVIEW_HOST${PREVIEW_ENV_HOST:+ and $PREVIEW_ENV_HOST} from the unix socket
+# $PREVIEW_ROOT/{name}/sock/nginx.sock (for an environment, {name} is a symlink to its instance).
+# A site asks for a password when $PREVIEW_ROOT/{name}/htpasswd exists.
+# One certificate must cover both host patterns.
+
+map \$http_upgrade \$preview_connection_upgrade {
+    default upgrade;
+    ''      close;
+}
 
 server {
     listen 80;
     listen [::]:80;
-    server_name ~^$1\$;
+    server_name $names_any;
     return 301 https://\$host\$request_uri;
 }
 
@@ -388,23 +408,23 @@ server {
     listen [::]:443 ssl;
     http2 on;
 
-    # Only a-z, 0-9 and '-' can match, so the paths below cannot escape $3.
-    server_name ~^$2\$;
+    # Only a-z, 0-9 and '-' can match, so the paths below cannot escape $PREVIEW_ROOT.
+    server_name $names;
 
-    ssl_certificate     $4;
-    ssl_certificate_key $5;
+    ssl_certificate     $PREVIEW_SSL_CERT;
+    ssl_certificate_key $PREVIEW_SSL_KEY;
 
     set \$preview_auth off;
-    if (-f $3/\$preview/htpasswd) {
+    if (-f $PREVIEW_ROOT/\$preview/htpasswd) {
         set \$preview_auth "Preview";
     }
     auth_basic           \$preview_auth;
-    auth_basic_user_file $3/\$preview/htpasswd;
+    auth_basic_user_file $PREVIEW_ROOT/\$preview/htpasswd;
 
     client_max_body_size 100m;
 
     location / {
-        proxy_pass http://unix:$3/\$preview/sock/nginx.sock;
+        proxy_pass http://unix:$PREVIEW_ROOT/\$preview/sock/nginx.sock;
         proxy_http_version 1.1;
         proxy_set_header Host              \$host;
         proxy_set_header X-Forwarded-For   \$proxy_add_x_forwarded_for;
@@ -419,39 +439,10 @@ server {
     error_page 502 = @preview_down;
     location @preview_down {
         default_type text/plain;
-        return 502 "This $6 is not running (or still starting).\n";
+        return 502 "This preview is not running (or still starting).\n";
     }
 }
 EOF
-}
-
-cmd_nginx_config() {
-    [[ -n ${PREVIEW_SSL_CERT:-} && -n ${PREVIEW_SSL_KEY:-} ]] || die "set PREVIEW_SSL_CERT and PREVIEW_SSL_KEY"
-    local re=${PREVIEW_HOST//./\\.} env_re
-    cat <<EOF
-# Generated by 'preview nginx-config'. Install it, and reload nginx, once per version of preview.
-# Serves $PREVIEW_HOST from the unix socket $PREVIEW_ROOT/{name}/sock/nginx.sock.
-EOF
-    [[ -z $PREVIEW_ENV_HOST ]] || cat <<EOF
-# Serves $PREVIEW_ENV_HOST from $HOSTS_DIR/{name}, a symlink to an instance.
-EOF
-    cat <<EOF
-# A site asks for a password when its instance directory has an htpasswd file.
-
-map \$http_upgrade \$preview_connection_upgrade {
-    default upgrade;
-    ''      close;
-}
-EOF
-    # Environments first: nginx uses the first regex that matches, and a label has no '--'.
-    if [[ -n $PREVIEW_ENV_HOST ]]; then
-        env_re=${PREVIEW_ENV_HOST//./\\.}
-        nginx_blocks "${env_re/\{name\}/[a-z0-9]+(?:-[a-z0-9]+)*}" \
-            "${env_re/\{name\}/(?<preview>[a-z0-9]+(?:-[a-z0-9]+)*)}" "$HOSTS_DIR" \
-            "${PREVIEW_ENV_SSL_CERT:-$PREVIEW_SSL_CERT}" "${PREVIEW_ENV_SSL_KEY:-$PREVIEW_SSL_KEY}" environment
-    fi
-    nginx_blocks "${re/\{name\}/[a-z0-9-]+}" "${re/\{name\}/(?<preview>[a-z0-9-]+)}" "$PREVIEW_ROOT" \
-        "$PREVIEW_SSL_CERT" "$PREVIEW_SSL_KEY" preview
 }
 
 # CI removes a deleted branch's preview: never an environment, never another branch's instance.

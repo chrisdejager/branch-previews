@@ -7,6 +7,9 @@ jobs:
     needs: build
     if: ${{ !failure() && !cancelled() && github.event_name != 'delete' }}
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      statuses: write       # the 'preview' link next to the checks of a pull request
     steps:
       - uses: actions/checkout@v4
         with: { sparse-checkout: compose.preview.yml, sparse-checkout-cone-mode: false }
@@ -15,10 +18,14 @@ jobs:
           KNOWN_HOSTS: ${{ vars.PREVIEW_SSH_KNOWN_HOSTS }}
           HOST: ${{ vars.PREVIEW_SSH_HOST }}
           REPO: ${{ github.event.repository.name }}
+          GH_TOKEN: ${{ github.token }}
         run: |
+          set -euo pipefail
           mkdir -p ~/.ssh && printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
           printf '%s\n' "$KEY" > ~/.ssh/key && chmod 600 ~/.ssh/key
-          tar -czf - compose.preview.yml | ssh -i ~/.ssh/key "$HOST" deploy "$REPO" "$GITHUB_REF_NAME" "$GITHUB_SHA"
+          url=$(tar -czf - compose.preview.yml | ssh -i ~/.ssh/key "$HOST" deploy "$REPO" "$GITHUB_REF_NAME" "$GITHUB_SHA" | tail -n1)
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$GITHUB_SHA" -f state=success -f context=preview \
+            -f target_url="$url" -f description="Open ${url#https://}" >/dev/null
 
   preview-remove:
     if: github.event_name == 'delete' && github.event.ref_type == 'branch'

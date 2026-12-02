@@ -62,14 +62,20 @@ pulls the images and starts them with Docker Compose. Hard requirements from the
   The deploy user is in the `docker` group, which is effectively root, so this matters.
 - **Environments are previews with a fixed hostname, not a second mechanism.** A branch listed in
   `$PREVIEW_CONFIG_DIR/<repo>/environments` (`<branch> <label>`) keeps its `<repo>--<branch>`
-  instance, volumes and preview hostname; `deploy` adds a symlink `$PREVIEW_ROOT/.hosts/<label>`
-  → `../<instance>`, and a second nginx block for `PREVIEW_ENV_HOST` proxies through it. So turning
+  instance, volumes and preview hostname; `deploy` adds a symlink `$PREVIEW_ROOT/<label>`
+  → `<instance>`, and `PREVIEW_ENV_HOST` is a second `server_name` regex in the same nginx block,
+  capturing into the same `$preview`, so one path scheme serves both. Loops over
+  `"$PREVIEW_ROOT"/*/` skip symlinks. One block means one certificate: it must cover both patterns
+  (a certificate can hold several wildcards), so there are no separate certificate settings. So turning
   a running preview into an environment needs no data migration, and adding one needs no reload.
   The symlink is the single source of truth for "is an environment" (`env_link_of`).
   Only a person on the server can make one: the CI key cannot write the config dir.
-- **Labels never contain `--`, preview names always do.** The environment regex excludes `--` and its
-  block comes first (nginx takes the first matching regex), so the two blocks can't take each
-  other's hostnames, even with overlapping patterns.
+- **Labels never contain `--`, preview names always do.** The environment regex excludes `--`, so a
+  preview hostname never resolves to a label, and a label can't collide with an instance directory.
+- **The URL on the pull request is a commit status**, not a GitHub Deployment: the workflow posts a
+  `preview` status with the URL as `target_url`. Deployments via `environment:` need environments,
+  which GitHub Free doesn't offer for private repositories; a status works on every plan with
+  `statuses: write`. Without that permission the step only warns, so existing callers don't break.
 - **Environments are only removed on purpose:** `prune`, `remove <repo>`, `remove --all` and the CI
   `remove` go through `remove_preview`, which skips them with a note (CI gets success, so deleting
   the branch doesn't fail a job). Only `remove <repo> <branch>` by a person removes one.

@@ -107,6 +107,9 @@ of the deploy user are not affected.
      needs: build
      if: ${{ !failure() && !cancelled() }}     # also runs on branch delete
      uses: OWNER/branch-previews/.github/workflows/preview.yml@v1
+     permissions:
+       contents: read
+       statuses: write     # the 'preview' link on the pull request
      with:
        ssh_host: ${{ vars.PREVIEW_SSH_HOST }}
        ssh_known_hosts: ${{ vars.PREVIEW_SSH_KNOWN_HOSTS }}
@@ -115,6 +118,8 @@ of the deploy user are not affected.
    ```
 
    Make sure your workflow also runs `on: delete`, so a deleted branch removes its preview.
+   With `permissions: statuses: write` on this job, every commit gets a `preview` status whose
+   *Details* link opens the preview, right next to the checks of its pull request.
    You don't need to fork this repository. `@v1` follows the latest v1 release; to control
    updates yourself, pin a commit SHA instead (the workflow receives your SSH key).
    Prefer no external workflow at all? [`examples/ci-inline.yml`](examples/ci-inline.yml) has
@@ -198,11 +203,13 @@ environment differs from a preview in three ways:
   the deploy goes ahead without a dump. Copy dumps off the server if the data matters.
 - **`PREVIEW_URL`** is the environment's own hostname.
 
-How it works: `deploy` makes a symlink `$PREVIEW_ROOT/.hosts/<label>` to the instance, and
-`nginx-config` adds a second server block for `PREVIEW_ENV_HOST` that follows it. Still no reload per
-environment. A label never contains `--` and a preview name always does, so the two blocks never take
-each other's hostnames. One consequence: every hostname of the `PREVIEW_ENV_HOST` shape that no other
-server block names exactly reaches this block, and gets a 502 if no environment has that label.
+How it works: `deploy` makes a symlink `$PREVIEW_ROOT/<label>` to the instance, and `nginx-config`
+adds `PREVIEW_ENV_HOST` as a second `server_name` to the same server block, so nginx follows it. Still
+no reload per environment. A label never contains `--` and a preview name always does, so the two
+never take each other's hostnames. One certificate must cover both patterns: with
+`{name}.preview.example.com` and `{name}.example.com`, request it for `*.preview.example.com` and
+`*.example.com` together. Every hostname of the `PREVIEW_ENV_HOST` shape that no other server block
+names exactly reaches this block, and gets a 502 if no environment has that label.
 
 ## Server settings
 
@@ -218,7 +225,6 @@ All settings live in `/etc/preview.env` (another location: set `PREVIEW_ENV`):
 | `PREVIEW_WEB_PORT` | `80` | port that service listens on |
 | `PREVIEW_HELPER_IMAGE` | `alpine` | used to delete root-owned files |
 | `PREVIEW_ENV_HOST` | (none) | hostname pattern for environments, e.g. `{name}.example.com` |
-| `PREVIEW_ENV_SSL_CERT`, `PREVIEW_ENV_SSL_KEY` | the preview certificate | certificate for those hostnames |
 | `PREVIEW_BACKUP_ROOT` | `/srv/preview-backups` | dumps of environments, one directory each |
 | `PREVIEW_KEEP_DUMPS` | `14` | dumps kept per environment |
 
