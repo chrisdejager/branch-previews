@@ -1,5 +1,6 @@
 # The same preview steps without the reusable workflow, if you prefer not to depend on
 # an external repository. Add these jobs to your own CI workflow (with on: push and delete).
+# For previews of pull requests, see the reusable workflow: it uses the head branch and head commit.
 jobs:
   # build: ... (as in examples/ci.yml)
 

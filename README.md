@@ -118,6 +118,11 @@ of the deploy user are not affected.
    ```
 
    Make sure your workflow also runs `on: delete`, so a deleted branch removes its preview.
+   **Previews only for pull requests** (fewer CI minutes): trigger on `push` to `main` and on
+   `pull_request` (`opened`, `synchronize`, `reopened`, `closed`) instead of every push and `delete`.
+   The workflow then deploys the pull request's head branch at its head commit (not GitHub's merge
+   commit, so build the images for `github.event.pull_request.head.sha`), and closing the pull
+   request removes the preview. A pull request from a fork gets no secrets and is skipped.
    With `permissions: statuses: write` on this job, every commit gets a `preview` status whose
    *Details* link opens the preview, right next to the checks of its pull request.
    You don't need to fork this repository. `@v1` follows the latest v1 release; to control

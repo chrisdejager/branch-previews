@@ -88,6 +88,11 @@ pulls the images and starts them with Docker Compose. Hard requirements from the
   `down`; a failed or empty dump stops the deploy before anything stops. Nothing running (or no
   `dump` file): deploy without a dump, with a note, so a crashed environment can still be fixed by
   a push. Dumps are named `<UTC time>-<old sha>.dump` so they sort by time; `PREVIEW_KEEP_DUMPS` kept.
+- **Pull requests are a second trigger, not a second mechanism.** On `pull_request` the workflow
+  takes `head_ref` and `pull_request.head.sha` (GitHub's own `ref_name` is `<n>/merge` and `sha`
+  the merge commit, which the pull request does not show), and `closed` removes like `delete`.
+  Callers that want fewer CI minutes trigger on `main` + pull requests instead of every push.
+  Fork pull requests are skipped in the job's `if`: they get no secrets.
 - **Earlier versions built images in the reusable workflow** (GHCR push, jq to extract `build:`
   sections). That was removed on purpose: building is the app's job. Don't add it back.
 
