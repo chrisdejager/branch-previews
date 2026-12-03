@@ -2,10 +2,14 @@
 # It does not build anything: the images must already be in a registry, built by
 # the app's own CI. See examples/ci.yml.
 #
-# On push:   send compose.preview.yml to the server: preview deploy <repo> <branch> <sha>,
+# On push, or pull_request (opened, synchronize, reopened):
+#            send compose.preview.yml to the server: preview deploy <repo> <branch> <sha>,
 #            then link the URL from the commit as a status named 'preview' (needs statuses: write
-#            in the calling job; without it the link is skipped with a warning)
-# On delete: preview remove <repo> <branch>
+#            in the calling job; without it the link is skipped with a warning). For a pull request
+#            the branch is its head branch and the sha its head commit, not GitHub's merge commit,
+#            so the caller must build the images for that commit too.
+# On delete, or pull_request closed: preview remove <repo> <branch>
+# A pull request from a fork is skipped: it gets no secrets, so it cannot deploy.
 name: preview
 
 on:
@@ -27,14 +31,18 @@ on:
 jobs:
   preview:
     runs-on: ubuntu-latest
-    if: github.event_name != 'delete' || github.event.ref_type == 'branch'
+    if: >-
+      (github.event_name != 'delete' || github.event.ref_type == 'branch') &&
+      (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
+    # By branch name; head_ref is only set on pull_request, and on delete github.ref is the default branch.
     concurrency:
-      group: preview-${{ github.repository }}-${{ github.event_name == 'delete' && github.event.ref || github.ref_name }}
+      group: preview-${{ github.repository }}-${{ github.event_name == 'delete' && github.event.ref || github.head_ref || github.ref_name }}
       cancel-in-progress: true
     env:
       REPO: ${{ github.event.repository.name }}
-      BRANCH: ${{ github.event_name == 'delete' && github.event.ref || github.ref_name }}
-      SHA: ${{ github.sha }}
+      BRANCH: ${{ github.event_name == 'delete' && github.event.ref || github.head_ref || github.ref_name }}
+      SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      REMOVE: ${{ github.event_name == 'delete' || (github.event_name == 'pull_request' && github.event.action == 'closed') }}
       HOST: ${{ inputs.ssh_host }}
     steps:
       - name: Set up SSH
@@ -47,18 +55,19 @@ jobs:
           printf '%s\n' "$KEY" > ~/.ssh/preview_key && chmod 600 ~/.ssh/preview_key
 
       - name: Remove preview
-        if: github.event_name == 'delete'
+        if: env.REMOVE == 'true'
         run: ssh -i ~/.ssh/preview_key "$HOST" remove "$REPO" "$BRANCH"
 
       - name: Get compose.preview.yml
-        if: github.event_name != 'delete'
+        if: env.REMOVE != 'true'
         uses: actions/checkout@v4
         with:
+          ref: ${{ env.SHA }}
           sparse-checkout: compose.preview.yml
           sparse-checkout-cone-mode: false
 
       - name: Deploy preview
-        if: github.event_name != 'delete'
+        if: env.REMOVE != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |

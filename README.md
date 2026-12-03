@@ -118,6 +118,13 @@ of the deploy user are not affected.
    ```
 
    Make sure your workflow also runs `on: delete`, so a deleted branch removes its preview.
+   **Previews only for pull requests** (fewer CI minutes): trigger on `push` to `main` and on
+   `pull_request` (`opened`, `synchronize`, `reopened`, `closed`) instead of every push and `delete`.
+   The workflow then deploys the pull request's head branch at its head commit (not GitHub's merge
+   commit, so build the images for `github.event.pull_request.head.sha`), and closing the pull
+   request removes the preview. A pull request from a fork gets no secrets and is skipped. GitHub runs no
+   `pull_request` workflows while a pull request has a merge conflict, so its preview is not updated until the conflict
+   is resolved, and one closed in that state is left for `prune`.
    With `permissions: statuses: write` on this job, every commit gets a `preview` status whose
    *Details* link opens the preview, right next to the checks of its pull request.
    You don't need to fork this repository. `@v1` follows the latest v1 release; to control
@@ -133,7 +140,7 @@ of the deploy user are not affected.
    ```
 
 4. **Add a `compose.preview.yml`** to the root of the repository, see
-   [`examples/compose.preview.yml`](examples/compose.preview.yml). It is always taken from the pushed branch.
+   [`examples/compose.preview.yml`](examples/compose.preview.yml). It is always taken from the deployed commit (for a pull request: its head commit).
    - Refer to your images with `${PREVIEW_SHA}`, e.g. `image: ghcr.io/owner/my-app-php:${PREVIEW_SHA}`.
      Nothing is built on the server; a `build:` section is ignored.
    - It needs a service `nginx`, based on the official nginx image (which includes `conf.d/*.conf`),
@@ -164,7 +171,7 @@ These variables are always available in `compose.preview.yml`:
 
 | variable | example |
 |---|---|
-| `PREVIEW_SHA` | the pushed commit, e.g. `3f2a9c1...` |
+| `PREVIEW_SHA` | the deployed commit, e.g. `3f2a9c1...` |
 | `PREVIEW_CONFIG` | `/srv/preview-config/my-app` |
 | `PREVIEW_URL` | `https://my-app--feature-x.preview.example.com` |
 | `PREVIEW_NAME` | `my-app--feature-x` |
