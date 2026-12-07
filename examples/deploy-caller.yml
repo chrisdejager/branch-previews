@@ -1,0 +1,20 @@
+# Put this in your app repository as .github/workflows/deploy.yml
+name: deploy
+
+on:
+  push:            # every branch; to limit: branches: ['feature/**', 'main']
+  delete:          # branch deleted -> its preview removed (an environment is kept)
+  workflow_dispatch:
+
+jobs:
+  deploy:
+    uses: OWNER/compose-deploy/.github/workflows/deploy.yml@v2   # or pin a commit SHA
+    permissions:
+      contents: read
+      packages: write
+      statuses: write       # the 'deploy' link next to the checks of a pull request
+    with:
+      ssh_host: ${{ vars.DEPLOY_SSH_HOST }}                # e.g. deploy@example.com
+      ssh_known_hosts: ${{ vars.DEPLOY_SSH_KNOWN_HOSTS }}  # ssh-keyscan -t ed25519 example.com
+    secrets:
+      ssh_key: ${{ secrets.DEPLOY_SSH_KEY }}

@@ -5,7 +5,9 @@ Context for working on this repository. User-facing docs are in README.md; this 
 
 ## What this is
 
-Branch preview environments on a single VPS that already runs production sites behind nginx.
+compose-deploy: deploys Git branches of Docker Compose apps on a single VPS that already runs
+production sites behind nginx. Every branch gets a preview hostname; branches named on the server
+(like `main`) are environments with a fixed hostname, dumps and protection against removal.
 A GitHub workflow in the app repo tells the server "deploy branch X at commit Y"; the server
 pulls the images and starts them with Docker Compose. Hard requirements from the author:
 
@@ -17,55 +19,56 @@ pulls the images and starts them with Docker Compose. Hard requirements from the
 
 ## Layout
 
-- `bin/preview`: the whole server side (deploy, remove, list, logs, prune, dump, nginx-config, ssh).
-- `.github/workflows/preview.yml`: reusable workflow (`on: workflow_call`). It does not run in
+- `bin/compose-deploy`: the whole server side (deploy, remove, list, logs, prune, dump, nginx-config, ssh).
+- `.github/workflows/deploy.yml`: reusable workflow (`on: workflow_call`). It does not run in
   this repo itself. App repos call it after their own build job. It only does SSH: it sends
-  `compose.preview.yml` and runs `deploy <repo> <branch> <sha>`, or `remove` on branch delete.
-- `examples/`: `ci.yml` (build + preview job), `ci-inline.yml` (same without the reusable
-  workflow), `compose.preview.yml`, `preview.env` (server settings).
+  `compose.deploy.yml` and runs `deploy <repo> <branch> <sha>`, or `remove` on branch delete.
+- `examples/`: `ci.yml` (build + deploy job), `ci-inline.yml` (same without the reusable
+  workflow), `deploy-caller.yml`, `compose.deploy.yml` (with a `dump` service),
+  `compose-deploy.env` (server settings).
 
 ## Design decisions and why
 
 - **Unix sockets instead of Traefik or a generated nginx config.** The host nginx has one regex
-  `server_name` that captures `{name}` and proxies to `$PREVIEW_ROOT/$preview/sock/nginx.sock`.
-  A new preview is just a new socket file, so no reload is needed. Traefik was considered:
+  `server_name` that captures `{name}` and proxies to `$DEPLOY_ROOT/$deploy_instance/sock/nginx.sock`.
+  A new instance is just a new socket file, so no reload is needed. Traefik was considered:
   it needs the Docker socket (root-equivalent) and is an extra daemon. Generating nginx confs
   per deploy would need reloads and sudo.
 - **Socket via an extra server block in the app's own nginx container.** The script writes
-  `socket.conf` (listen on `/sock/nginx.sock`, proxy to `127.0.0.1:$PREVIEW_WEB_PORT`) and mounts
+  `socket.conf` (listen on `/sock/nginx.sock`, proxy to `127.0.0.1:$DEPLOY_WEB_PORT`) and mounts
   it into `conf.d/`. The app's own nginx config stays untouched. nginx creates unix sockets with
   mode 0666, so the host nginx (`www-data`) can connect without permission tricks.
-- **Generated compose override** (`override.yml` per preview): `build: !reset null`,
+- **Generated compose override** (`override.yml` per instance): `build: !reset null`,
   `ports: !reset []`, `restart: unless-stopped` for every service, and the socket mounts for the
   web service. This lets one VPS run many branches without port clashes.
 - **Names are `<repo>--<branch>`.** `slug()` turns every run of non-alphanumerics into one dash,
   so a slug never contains `--`, which makes `--` an unambiguous separator (needed for
-  `preview remove <repo>`). Names are shortened with a hash so the DNS label stays at most 63 chars,
-  taking into account any characters that share the label with `{name}` in `PREVIEW_HOST`.
-- **`PREVIEW_HOST` is a pattern with `{name}`**, for example `{name}.preview.example.com` or
+  `compose-deploy remove <repo>`). Names are shortened with a hash so the DNS label stays at most 63 chars,
+  taking into account any characters that share the label with `{name}` in `DEPLOY_PREVIEW_HOST`.
+- **`DEPLOY_PREVIEW_HOST` is a pattern with `{name}`**, for example `{name}.preview.example.com` or
   `{name}-preview.example.com`. The nginx regex is derived from it.
-- **Password protection is optional, per repo.** If `$PREVIEW_CONFIG_DIR/<repo>/htpasswd` exists,
-  deploy copies it into the preview dir. nginx checks for that file per request
-  (`if (-f ...) { set $preview_auth "Preview"; }` + `auth_basic $preview_auth`), so it can be
+- **Password protection is optional, per repo.** If `$DEPLOY_CONFIG_DIR/<repo>/htpasswd` exists,
+  deploy copies it into the instance dir. nginx checks for that file per request
+  (`if (-f ...) { set $deploy_auth "Protected"; }` + `auth_basic $deploy_auth`), so it can be
   turned on and off without a reload.
-- **Config per repo** in `$PREVIEW_CONFIG_DIR/<repo>/`: `.env` is used both for compose
+- **Config per repo** in `$DEPLOY_CONFIG_DIR/<repo>/`: `.env` is used both for compose
   interpolation (`--env-file`) and, if the app wants, as `env_file:`. Per-branch overrides were
   deliberately left out for now (maybe later: `.env.<branch>`).
-- **Variables for compose.preview.yml:** `PREVIEW_SHA`, `PREVIEW_URL`, `PREVIEW_CONFIG`,
-  `PREVIEW_NAME`, `PREVIEW_REPO`, `PREVIEW_BRANCH`. Server settings also use the `PREVIEW_`
+- **Variables for compose.deploy.yml:** `DEPLOY_SHA`, `DEPLOY_URL`, `DEPLOY_CONFIG`,
+  `DEPLOY_NAME`, `DEPLOY_REPO`, `DEPLOY_BRANCH`. Server settings also use the `DEPLOY_`
   prefix but are not exported, so they don't reach compose.
 - **Deploy order:** extract to `src.new`, validate, pull all images while the old version still
   runs (a failed pull changes nothing), then `down` (volumes kept), swap, `up --no-build --pull never`.
 - **Deleting goes through a container** (`rootrm`), because containers write root-owned files.
-- **SSH key is restricted** with `restrict,command="/usr/local/bin/preview ssh"`. `cmd_ssh`
+- **SSH key is restricted** with `restrict,command="/usr/local/bin/compose-deploy ssh"`. `cmd_ssh`
   splits `SSH_ORIGINAL_COMMAND` with globbing off and only allows `deploy` and `remove <repo> <branch>`.
   The deploy user is in the `docker` group, which is effectively root, so this matters.
 - **Environments are previews with a fixed hostname, not a second mechanism.** A branch listed in
-  `$PREVIEW_CONFIG_DIR/<repo>/environments` (`<branch> <label>`) keeps its `<repo>--<branch>`
-  instance, volumes and preview hostname; `deploy` adds a symlink `$PREVIEW_ROOT/<label>`
-  → `<instance>`, and `PREVIEW_ENV_HOST` is a second `server_name` regex in the same nginx block,
-  capturing into the same `$preview`, so one path scheme serves both. Loops over
-  `"$PREVIEW_ROOT"/*/` skip symlinks. One block means one certificate: it must cover both patterns
+  `$DEPLOY_CONFIG_DIR/<repo>/environments` (`<branch> <label>`) keeps its `<repo>--<branch>`
+  instance, volumes and preview hostname; `deploy` adds a symlink `$DEPLOY_ROOT/<label>`
+  → `<instance>`, and `DEPLOY_ENV_HOST` is a second `server_name` regex in the same nginx block,
+  capturing into the same `$deploy_instance`, so one path scheme serves both. Loops over
+  `"$DEPLOY_ROOT"/*/` skip symlinks. One block means one certificate: it must cover both patterns
   (a certificate can hold several wildcards), so there are no separate certificate settings. So turning
   a running preview into an environment needs no data migration, and adding one needs no reload.
   The symlink is the single source of truth for "is an environment" (`env_link_of`).
@@ -73,7 +76,7 @@ pulls the images and starts them with Docker Compose. Hard requirements from the
 - **Labels never contain `--`, preview names always do.** The environment regex excludes `--`, so a
   preview hostname never resolves to a label, and a label can't collide with an instance directory.
 - **The URL on the pull request is a commit status**, not a GitHub Deployment: the workflow posts a
-  `preview` status with the URL as `target_url`. Deployments via `environment:` need environments,
+  `deploy` status with the URL as `target_url`. Deployments via `environment:` need environments,
   which GitHub Free doesn't offer for private repositories; a status works on every plan with
   `statuses: write`. Without that permission the step only warns, so existing callers don't break.
 - **Environments are only removed on purpose:** `prune`, `remove <repo>`, `remove --all` and the CI
@@ -82,12 +85,16 @@ pulls the images and starts them with Docker Compose. Hard requirements from the
 - **One instance per branch.** Branches whose names clean up to the same slug (`Main`, `main-`) would
   share `<repo>--main`; `deploy` and the CI `remove` refuse a branch that doesn't match `.meta`, so
   such a branch can't overwrite or delete an environment. `remove_instance` also refuses a name
-  without `--`: an empty slug once made it delete all of `PREVIEW_ROOT`.
-- **Dump before every deploy of an environment**, database-agnostic: `$PREVIEW_CONFIG_DIR/<repo>/dump`
-  is one line of compose arguments whose stdout is the dump. It runs after the pull and before
-  `down`; a failed or empty dump stops the deploy before anything stops. Nothing running (or no
-  `dump` file): deploy without a dump, with a note, so a crashed environment can still be fixed by
-  a push. Dumps are named `<UTC time>-<old sha>.dump` so they sort by time; `PREVIEW_KEEP_DUMPS` kept.
+  without `--`: an empty slug once made it delete all of `DEPLOY_ROOT`.
+- **Dump before every deploy of an environment**, database-agnostic and defined by the app: a
+  service `dump` in `compose.deploy.yml`, in profile `dump` so `up` ignores it; its stdout is the
+  dump (`run --rm -T --no-deps dump`, with the running version's compose file). It runs after the
+  pull and before `down`; a failed or empty dump stops the deploy before anything stops. Nothing
+  running (or no `dump` service): deploy without a dump, with a note, so a crashed environment can
+  still be fixed by a push. Dumps are named `<UTC time>-<old sha>.dump` so they sort by time;
+  `DEPLOY_KEEP_DUMPS` kept. v1 had a one-line `$CONFIG_DIR/<repo>/dump` file of compose arguments
+  (no quoting, server-side config); it was replaced because how to dump belongs to the app.
+  The override gives `dump` `build`/`ports` resets but no `restart` (it is a one-off `run --rm`).
 - **Pull requests are a second trigger, not a second mechanism.** On `pull_request` the workflow
   takes `head_ref` and `pull_request.head.sha` (GitHub's own `ref_name` is `<n>/merge` and `sha`
   the merge commit, which the pull request does not show), and `closed` removes like `delete`.
@@ -113,24 +120,24 @@ pulls the images and starts them with Docker Compose. Hard requirements from the
 
 There is no test suite yet. What was used during development:
 
-- `bash -n bin/preview` for syntax.
+- `bash -n bin/compose-deploy` for syntax.
 - **nginx end to end:** run three nginx instances with custom `-c` configs: an "app" on
   `127.0.0.1:8081`, a "container" nginx using the generated `socket.conf` (socket path adjusted),
-  and the host config from `preview nginx-config` (self-signed cert, `[::]` and `http2` lines
+  and the host config from `compose-deploy nginx-config` (self-signed cert, `[::]` and `http2` lines
   removed when needed). Then `curl -k --noproxy '*' --resolve <host>:443:127.0.0.1 ...`.
   Check: 200 for a public preview, 401/200 with an `htpasswd`, 502 with the
   "not running" message for an unknown name, 301 on port 80.
-- **Compose logic:** source the functions from `bin/preview` (from `PREVIEW_HOST=` up to
-  `cmd_deploy()`), build a fake preview dir with `.meta` and `src/compose.preview.yml`, call
+- **Compose logic:** source the functions from `bin/compose-deploy` (from `DEPLOY_PREVIEW_HOST=` up to
+  `cmd_deploy()`), build a fake instance dir with `.meta` and `src/compose.deploy.yml`, call
   `write_override` and inspect `dc <name> config --format json` with jq (no build/ports left,
-  socket mounts present, `${PREVIEW_SHA}` and `.env` values interpolated). This needs no Docker daemon.
+  socket mounts present, `${DEPLOY_SHA}` and `.env` values interpolated). This needs no Docker daemon.
 - **Script logic** (deploy, dump, environments, prune, remove): a stub `docker` on `PATH` that logs
   its calls, fakes `compose config/ps/exec/up/down` and does the helper container's `rm` itself;
-  settings in a scratch `PREVIEW_ENV` with every directory in a temp dir. Let the stub's `up` bind
+  settings in a scratch `DEPLOY_SETTINGS` with every directory in a temp dir. Let the stub's `up` bind
   the socket (`cd` into `sock/` first: AF_UNIX paths max out at 108 chars), or each deploy waits 30s.
   Cases worth keeping: dump before `down`, failing/empty dump and failing `ps` stop the deploy,
   rotation, prune/remove/CI remove keep an environment, `Main` vs `main`, an empty branch slug.
-- **ShellCheck:** `docker run --rm -v "$PWD:/mnt:ro" koalaman/shellcheck:stable /mnt/bin/preview`.
+- **ShellCheck:** `docker run --rm -v "$PWD:/mnt:ro" koalaman/shellcheck:stable /mnt/bin/compose-deploy`.
 - Not tested yet: a real run on GitHub Actions and real containers on a server.
 
 ## Open items
@@ -145,7 +152,10 @@ There is no test suite yet. What was used during development:
 - Everything in the repo is in English.
 - `OWNER` in README.md and examples/ is a deliberate placeholder for the reader's own GitHub
   user. Don't replace it with the real user.
-- `v1` is tagged and pushed. README and examples refer to `@v1` and to
-  `raw.githubusercontent.com/OWNER/branch-previews/v1/...`.
+- The project was called `branch-previews` (command `preview`, `PREVIEW_` variables) up to `v1`.
+  `v2` renamed it to `compose-deploy`, because `main` deploys (environments) made previews only one
+  of its two uses. README and examples refer to `@v2` and to
+  `raw.githubusercontent.com/OWNER/compose-deploy/v2/...`; the README has an upgrade section.
+- Variables use the `DEPLOY_` prefix, never `COMPOSE_`: Docker Compose reads `COMPOSE_*` itself.
 - Keep the script dependency-free beyond bash, coreutils, flock, tar, docker.
 - Prefer the simplest solution that keeps the hard requirements above.
