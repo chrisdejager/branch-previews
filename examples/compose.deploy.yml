@@ -1,0 +1,50 @@
+# Example compose.deploy.yml for a PHP app with PostgreSQL, in the root of the repository.
+#
+# Rules:
+# - Images come from a registry (built by your CI, see examples/ci.yml); nothing is built
+#   on the server. Use ${DEPLOY_SHA} to get the images of exactly this commit.
+# - There is a service `nginx` based on the official nginx image (it includes conf.d/*.conf)
+#   that listens on port 80. Both can be changed with DEPLOY_WEB_SERVICE / DEPLOY_WEB_PORT.
+# - Only this file is sent to the server: everything else is in the images or on the server
+#   in ${DEPLOY_CONFIG}. No bind mounts of source code, no container_name.
+#   Published ports are fine; they are removed automatically.
+#
+# Available: ${DEPLOY_SHA} ${DEPLOY_URL} ${DEPLOY_CONFIG} ${DEPLOY_NAME} ${DEPLOY_REPO}
+# ${DEPLOY_BRANCH}, plus every variable from ${DEPLOY_CONFIG}/.env (like ${DB_PASSWORD}).
+
+services:
+  nginx:
+    image: ghcr.io/owner/my-app-nginx:${DEPLOY_SHA}
+    depends_on: [php]
+
+  php:
+    image: ghcr.io/owner/my-app-php:${DEPLOY_SHA}
+    env_file: ${DEPLOY_CONFIG}/.env
+    environment:
+      APP_URL: ${DEPLOY_URL}
+      TRUSTED_PROXIES: 127.0.0.1
+      DATABASE_URL: postgresql://app:${DB_PASSWORD}@db:5432/app
+    volumes:
+      - ${DEPLOY_CONFIG}/keys:/app/keys:ro    # example of an extra file from the server
+
+  db:
+    image: postgres:17
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_DB: app
+      POSTGRES_PASSWORD: ${DB_PASSWORD}
+    volumes:
+      - db:/var/lib/postgresql/data
+
+  # Optional: how to dump this app's data. Environments are dumped before every deploy, and
+  # 'compose-deploy dump <repo> <branch>' runs it by hand or from cron. Whatever it writes to
+  # stdout is the dump. The profile keeps 'up' from starting it; the name must be 'dump'.
+  dump:
+    image: postgres:17
+    profiles: [dump]
+    environment:
+      PGPASSWORD: ${DB_PASSWORD}
+    command: pg_dump -h db -U app -Fc app
+
+volumes:
+  db:

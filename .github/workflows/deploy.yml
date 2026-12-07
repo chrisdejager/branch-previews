@@ -1,16 +1,17 @@
-# Reusable workflow: tell the server to deploy (or remove) the preview of a branch.
+# Reusable workflow: tell the server to deploy (or remove) a branch with compose-deploy.
 # It does not build anything: the images must already be in a registry, built by
 # the app's own CI. See examples/ci.yml.
 #
 # On push, or pull_request (opened, synchronize, reopened):
-#            send compose.preview.yml to the server: preview deploy <repo> <branch> <sha>,
-#            then link the URL from the commit as a status named 'preview' (needs statuses: write
+#            send compose.deploy.yml to the server: compose-deploy deploy <repo> <branch> <sha>,
+#            then link the URL from the commit as a status named 'deploy' (needs statuses: write
 #            in the calling job; without it the link is skipped with a warning). For a pull request
 #            the branch is its head branch and the sha its head commit, not GitHub's merge commit,
 #            so the caller must build the images for that commit too.
-# On delete, or pull_request closed: preview remove <repo> <branch>
+# On delete, or pull_request closed: compose-deploy remove <repo> <branch>
+#            (an environment is kept)
 # A pull request from a fork is skipped: it gets no secrets, so it cannot deploy.
-name: preview
+name: compose-deploy
 
 on:
   workflow_call:
@@ -25,18 +26,18 @@ on:
         required: true
     secrets:
       ssh_key:
-        description: Private key whose public key has command="preview ssh" on the server
+        description: Private key whose public key has command="compose-deploy ssh" on the server
         required: true
 
 jobs:
-  preview:
+  deploy:
     runs-on: ubuntu-latest
     if: >-
       (github.event_name != 'delete' || github.event.ref_type == 'branch') &&
       (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     # By branch name; head_ref is only set on pull_request, and on delete github.ref is the default branch.
     concurrency:
-      group: preview-${{ github.repository }}-${{ github.event_name == 'delete' && github.event.ref || github.head_ref || github.ref_name }}
+      group: compose-deploy-${{ github.repository }}-${{ github.event_name == 'delete' && github.event.ref || github.head_ref || github.ref_name }}
       cancel-in-progress: true
     env:
       REPO: ${{ github.event.repository.name }}
@@ -52,33 +53,33 @@ jobs:
         run: |
           mkdir -p ~/.ssh && chmod 700 ~/.ssh
           printf '%s\n' "$KNOWN_HOSTS" > ~/.ssh/known_hosts
-          printf '%s\n' "$KEY" > ~/.ssh/preview_key && chmod 600 ~/.ssh/preview_key
+          printf '%s\n' "$KEY" > ~/.ssh/deploy_key && chmod 600 ~/.ssh/deploy_key
 
-      - name: Remove preview
+      - name: Remove
         if: env.REMOVE == 'true'
-        run: ssh -i ~/.ssh/preview_key "$HOST" remove "$REPO" "$BRANCH"
+        run: ssh -i ~/.ssh/deploy_key "$HOST" remove "$REPO" "$BRANCH"
 
-      - name: Get compose.preview.yml
+      - name: Get compose.deploy.yml
         if: env.REMOVE != 'true'
         uses: actions/checkout@v4
         with:
           ref: ${{ env.SHA }}
-          sparse-checkout: compose.preview.yml
+          sparse-checkout: compose.deploy.yml
           sparse-checkout-cone-mode: false
 
-      - name: Deploy preview
+      - name: Deploy
         if: env.REMOVE != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          [ -f compose.preview.yml ] || { echo "::error::no compose.preview.yml in this branch"; exit 1; }
-          tar -czf - compose.preview.yml \
-            | ssh -i ~/.ssh/preview_key "$HOST" deploy "$REPO" "$BRANCH" "$SHA" \
+          [ -f compose.deploy.yml ] || { echo "::error::no compose.deploy.yml in this branch"; exit 1; }
+          tar -czf - compose.deploy.yml \
+            | ssh -i ~/.ssh/deploy_key "$HOST" deploy "$REPO" "$BRANCH" "$SHA" \
             | tee /tmp/out
           url=$(tail -n1 /tmp/out)
-          echo "### Preview: $url" >> "$GITHUB_STEP_SUMMARY"
-          # A 'preview' line with a Details link next to the checks of the pull request.
-          gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state=success -f context=preview \
+          echo "### Deployed: $url" >> "$GITHUB_STEP_SUMMARY"
+          # A 'deploy' line with a Details link next to the checks of the pull request.
+          gh api "repos/$GITHUB_REPOSITORY/statuses/$SHA" -f state=success -f context=deploy \
             -f target_url="$url" -f description="Open ${url#https://}" >/dev/null \
-            || echo "::warning::no preview link on the commit (give the calling job 'statuses: write')"
+            || echo "::warning::no link on the commit (give the calling job 'statuses: write')"
