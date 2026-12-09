@@ -1,7 +1,8 @@
 # CLAUDE.md
 
-Context for working on this repository. User-facing docs are in README.md; this file explains
-**why** things are the way they are, what bit us, and how to test.
+Context for working on this repository. User-facing docs are in README.md (setup) and
+docs/reference.md (details); this file explains **why** things are the way they are, what bit us,
+and how to test.
 
 ## What this is
 
@@ -23,6 +24,8 @@ pulls the images and starts them with Docker Compose. Hard requirements from the
 - `.github/workflows/deploy.yml`: reusable workflow (`on: workflow_call`). It does not run in
   this repo itself. App repos call it after their own build job. It only does SSH: it sends
   `compose.deploy.yml` and runs `deploy <repo> <branch> <sha>`, or `remove` on branch delete.
+- `README.md`: what it is and the setup, kept short. `docs/reference.md`: triggers, per-app
+  config, environments, dumps, server settings, good to know.
 - `examples/`: `ci.yml` (build + deploy job), `ci-inline.yml` (same without the reusable
   workflow), `deploy-caller.yml`, `compose.deploy.yml` (with a `dump` service),
   `compose-deploy.env` (server settings).
@@ -155,7 +158,8 @@ There is no test suite yet. What was used during development:
 - The project was called `branch-previews` (command `preview`, `PREVIEW_` variables) up to `v1`.
   `v2` renamed it to `compose-deploy`, because `main` deploys (environments) made previews only one
   of its two uses. README and examples refer to `@v2` and to
-  `raw.githubusercontent.com/OWNER/compose-deploy/v2/...`; the README has an upgrade section.
+  `raw.githubusercontent.com/OWNER/compose-deploy/v2/...`. The v1 upgrade section was dropped from the
+  README once the only v1 user had upgraded.
 - Variables use the `DEPLOY_` prefix, never `COMPOSE_`: Docker Compose reads `COMPOSE_*` itself.
 - Keep the script dependency-free beyond bash, coreutils, flock, tar, docker.
 - Prefer the simplest solution that keeps the hard requirements above.
